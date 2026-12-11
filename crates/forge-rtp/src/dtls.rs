@@ -571,6 +571,20 @@ impl DtlsConnection {
     /// profile we know how to use.
     #[cfg(feature = "dtls")]
     pub fn export_srtp_keys(&self) -> Result<(SrtpKeyMaterial, SrtpKeyMaterial)> {
+        let (key_material, profile) = self.export_srtp_keying_material()?;
+        SrtpKeyMaterial::pair_from_keying_material(&key_material, profile)
+    }
+
+    /// The keying material RFC 5764 §4.2 exports for the negotiated SRTP
+    /// profile, undivided: `2 × (key_len + salt_len)` bytes, laid out
+    /// `client_key | server_key | client_salt | server_salt`.
+    ///
+    /// For a caller that derives the SRTP keys from this and something
+    /// else it agreed out of band, and then divides the result with
+    /// [`SrtpKeyMaterial::pair_from_keying_material`]. Everyone else wants
+    /// [`export_srtp_keys`](Self::export_srtp_keys).
+    #[cfg(feature = "dtls")]
+    pub fn export_srtp_keying_material(&self) -> Result<(Vec<u8>, SrtpProfile)> {
         use openssl::srtp::SrtpProfileId;
 
         if self.state != DtlsState::Connected {
@@ -599,42 +613,17 @@ impl DtlsConnection {
             }
         };
 
-        let key_len = profile.master_key_len();
-        let salt_len = profile.master_salt_len();
-        // Layout per RFC 5764 §4.2:
-        //   client_key | server_key | client_salt | server_salt
-        let total = 2 * (key_len + salt_len);
+        let total = 2 * (profile.master_key_len() + profile.master_salt_len());
         let mut key_material = vec![0u8; total];
-
-        let label = "EXTRACTOR-dtls_srtp";
         self.ssl
-            .export_keying_material(&mut key_material, label, None)
+            .export_keying_material(&mut key_material, "EXTRACTOR-dtls_srtp", None)
             .map_err(|e| ForgeError::Internal(format!("Failed to export keys: {}", e)))?;
 
-        let client_master_key = key_material[0..key_len].to_vec();
-        let server_master_key = key_material[key_len..2 * key_len].to_vec();
-        let salt_base = 2 * key_len;
-        let client_master_salt = key_material[salt_base..salt_base + salt_len].to_vec();
-        let server_master_salt =
-            key_material[salt_base + salt_len..salt_base + 2 * salt_len].to_vec();
-
-        let client_keys = SrtpKeyMaterial {
-            master_key: client_master_key,
-            master_salt: client_master_salt,
-            profile,
-        };
-        let server_keys = SrtpKeyMaterial {
-            master_key: server_master_key,
-            master_salt: server_master_salt,
-            profile,
-        };
-
         debug!(
-            "Exported DTLS-SRTP keys ({:?}: {}-byte key, {}-byte salt, {} bytes total)",
-            profile, key_len, salt_len, total
+            "Exported DTLS-SRTP keying material ({:?}: {} bytes)",
+            profile, total
         );
-
-        Ok((client_keys, server_keys))
+        Ok((key_material, profile))
     }
 
     /// Drive DTLS retransmission (RFC 6347 §4.2.4) when no packet has

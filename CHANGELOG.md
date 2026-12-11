@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **forge-webrtc 0.12.0, forge-rtp 0.9.0 — an application can derive the SRTP
+  keys from the DTLS export and something of its own.**
+  `PeerConnection::set_srtp_keying_transform` (and the same on `Transport`)
+  takes a `KeyingTransform`, a closure given the keying material of RFC 5764
+  §4.2 and returning as many bytes, which are divided into the SRTP keys the
+  same way. It is for peers that agree further secret material in their
+  signalling and mix it in, so that media keys do not rest on the DTLS key
+  exchange alone (DSIP's WebRTC binding §7.1 mixes in secrets carried under a
+  post-quantum seal). Both sides must apply the same transform: with one on
+  one side only, SRTP does not authenticate and nothing is delivered.
+  `TransportConfig::await_keying_transform` makes a handshake that completes
+  before the transform is set wait for it (up to `dtls_timeout`);
+  `set_srtp_keying_transform(None)` releases such a connection with RFC
+  5764's keys. Once the keys are installed the call is refused.
+  In forge-rtp, `DtlsConnection::export_srtp_keying_material` returns the
+  export undivided with its profile and
+  `SrtpKeyMaterial::pair_from_keying_material` divides it;
+  `export_srtp_keys` is the two together, as before.
+  **Breaking:** `TransportConfig` has a new field; a struct literal without
+  `..Default::default()` adds `await_keying_transform: false`.
+
 ## [2026-11-22] — workspace release
 
 **Crate versions:** forge-sdp **0.3.0** (was 0.2.3) and forge-hep **0.1.0**
