@@ -1957,8 +1957,9 @@ pub struct ConferenceBridge {
     default_format: AudioFormat,
     /// Default frame size for mixing
     default_frame_size: usize,
-    /// Mixer options to apply to new rooms
-    mixer_options: forge_mixer::MixerOptions,
+    /// Mixer options to apply to new rooms: set again by
+    /// [`ConferenceBridge::set_mixer_options`], taken by the rooms made after.
+    mixer_options: parking_lot::RwLock<forge_mixer::MixerOptions>,
 }
 
 impl ConferenceBridge {
@@ -1980,8 +1981,19 @@ impl ConferenceBridge {
             rooms: Arc::new(DashMap::new()),
             default_format,
             default_frame_size,
-            mixer_options,
+            mixer_options: parking_lot::RwLock::new(mixer_options),
         })
+    }
+
+    /// The mixer options rooms are made with from now on. Rooms already
+    /// open keep theirs.
+    pub fn set_mixer_options(&self, mixer_options: forge_mixer::MixerOptions) {
+        *self.mixer_options.write() = mixer_options;
+    }
+
+    /// The mixer options new rooms are made with.
+    pub fn mixer_options(&self) -> forge_mixer::MixerOptions {
+        self.mixer_options.read().clone()
     }
 
     /// Create a new conference room
@@ -2021,7 +2033,7 @@ impl ConferenceBridge {
                     &room_id,
                     format,
                     self.default_frame_size,
-                    self.mixer_options.clone(),
+                    self.mixer_options.read().clone(),
                 )?);
                 entry.insert(room.clone());
                 room

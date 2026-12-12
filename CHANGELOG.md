@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **forge-api 0.7.0, forge-conference 0.24.1 — a running server's settings
+  changed in place.** `ApiServer::controls` returns `ApiControls`, which sets
+  the bearer tokens (`set_auth`, refused with authentication on and no
+  token), the rate limit (`set_rate_limit`, counts starting afresh), CORS
+  (`set_cors`, judged per request; an origin that is no header value
+  refused), the AI endpoints sessions may stream to
+  (`set_ai_allowed_endpoints`), the mixer buffer of rooms made from now on
+  (`set_mixer_max_buffer_frames`), and the HTTPS identity for the next
+  handshake (`set_tls_config`, `reload_tls`). A refused change keeps what is
+  in use. `AppState::ai_allowed_endpoints` is now shared behind a lock (the
+  breaking change), and forge-conference's `ConferenceBridge` gains
+  `set_mixer_options` and `mixer_options`.
+
 - **forge-webrtc 0.12.1, forge-rtp 0.9.1 — a connection says what protects
   its media.** `PeerConnection::media_security` (and the same on `Transport`)
   returns a `MediaSecurity` once the SRTP keys are installed: the DTLS version
