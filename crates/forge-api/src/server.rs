@@ -766,6 +766,126 @@ mod tests {
         let server = ApiServer::new(config).await;
         let _router = server.build_router();
     }
+
+    #[tokio::test]
+    async fn controls_change_a_built_router() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let mut config = ApiServerConfig::default();
+        let temp_root = std::env::temp_dir().join("forge-test-root-controls");
+        config.recording_root_jail = temp_root.clone();
+        config.recording_base_dir = temp_root.join("recordings");
+        config.prompts_base_dir = std::env::temp_dir().join("forge-test-prompts-controls");
+        config.auth_tokens = vec!["first".to_string()];
+        config.enable_cors = false;
+        let server = ApiServer::new(config).await;
+        let controls = server.controls();
+        let router = server.build_router();
+
+        let get = |token: &str, origin: &str| {
+            let router = router.clone();
+            let request = Request::builder()
+                .uri("/no-such-route")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::ORIGIN, origin)
+                .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    4000,
+                ))))
+                .body(Body::empty())
+                .unwrap();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+        let allowed_origin = |response: &axum::response::Response| {
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+
+        // As built: the first token is taken, CORS is off.
+        let response = get("first", "https://a.example").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(allowed_origin(&response), None);
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // New tokens are taken by the next request; the old one is refused.
+        controls
+            .set_auth(false, &["second".to_string()], &[])
+            .unwrap();
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("first", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Authentication on with no token is refused, keeping what is in use.
+        assert!(controls.set_auth(false, &[], &[]).is_err());
+        assert_eq!(
+            get("first", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // CORS for a listed origin only.
+        controls
+            .set_cors(true, &["https://a.example".to_string()])
+            .unwrap();
+        assert_eq!(
+            allowed_origin(&get("second", "https://a.example").await).as_deref(),
+            Some("https://a.example")
+        );
+        assert_eq!(
+            allowed_origin(&get("second", "https://b.example").await),
+            None
+        );
+
+        // An origin that is no header value is refused, keeping the policy.
+        assert!(controls
+            .set_cors(true, &["bad\norigin".to_string()])
+            .is_err());
+        assert_eq!(
+            allowed_origin(&get("second", "https://a.example").await).as_deref(),
+            Some("https://a.example")
+        );
+
+        // The rate limit, counting afresh.
+        controls.set_rate_limit(1, Duration::from_secs(60));
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // The AI endpoints and the mixer buffer for rooms made from now on.
+        controls.set_ai_allowed_endpoints(vec!["wss://ai.example".to_string()]);
+        assert_eq!(
+            *server.state.ai_allowed_endpoints.read(),
+            vec!["wss://ai.example".to_string()]
+        );
+        controls.set_mixer_max_buffer_frames(7);
+        assert_eq!(
+            server
+                .state
+                .conference_bridge
+                .mixer_options()
+                .max_buffer_frames,
+            7
+        );
+
+        // No HTTPS listener: nothing to set an identity on.
+        assert!(controls.reload_tls("cert.pem", "key.pem").await.is_err());
+    }
 }
 
 /// The auth config for `auth_tokens` (Operator scope) and `admin_tokens`
