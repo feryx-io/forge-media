@@ -263,7 +263,9 @@ pub struct AppState {
     pub storage_manager: Arc<tokio::sync::Mutex<forge_storage::StorageManager>>,
     pub recording_base_dir: std::path::PathBuf,
     pub prompts_base_dir: std::path::PathBuf,
-    pub ai_allowed_endpoints: Vec<String>,
+    /// The AI endpoints a session may stream to: shared by every clone of
+    /// the state and set again by [`crate::server::ApiControls`].
+    pub ai_allowed_endpoints: Arc<parking_lot::RwLock<Vec<String>>>,
     pub event_bus: crate::EventBus,
     pub core_event_bus: Arc<forge_core::EventBus>,
     pub webrtc_manager: Arc<super::webrtc::WebRtcManager>,
@@ -310,7 +312,7 @@ impl AppState {
             storage_manager,
             recording_base_dir,
             prompts_base_dir,
-            ai_allowed_endpoints,
+            ai_allowed_endpoints: Arc::new(parking_lot::RwLock::new(ai_allowed_endpoints)),
             event_bus,
             core_event_bus,
             webrtc_manager,

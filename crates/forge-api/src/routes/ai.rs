@@ -153,7 +153,7 @@ async fn attach_ai(
         .map_err(|e| ApiError::InvalidRequest(format!("Validation failed: {}", e)))?;
 
     if let Some(endpoint) = request.endpoint.as_ref() {
-        validate_ai_endpoint(endpoint, &state.ai_allowed_endpoints)?;
+        validate_ai_endpoint(endpoint, &state.ai_allowed_endpoints.read())?;
     }
 
     let call_id = CallId(call_id.clone());

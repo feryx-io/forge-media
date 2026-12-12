@@ -2,8 +2,8 @@
 
 use crate::middleware;
 use crate::routes::{self, prometheus::MetricsHandle, sessions::AppState};
+use arc_swap::ArcSwap;
 use axum::middleware as axum_middleware;
-use axum::Extension;
 use axum::Router;
 use axum_server::tls_rustls::{bind_rustls, RustlsConfig};
 use forge_core::EventBus;
@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tower::ServiceBuilder;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{error, info, warn};
 
 /// API server configuration
@@ -105,8 +106,7 @@ impl Default for ApiServerConfig {
 pub struct ApiServer {
     config: ApiServerConfig,
     state: Arc<AppState>,
-    auth_config: middleware::auth::AuthConfig,
-    rate_limiter: middleware::RateLimiter,
+    controls: ApiControls,
     #[allow(dead_code)]
     siprec_manager: Option<forge_siprec::SiprecManager>,
     #[cfg(feature = "ha")]
@@ -292,48 +292,38 @@ impl ApiServer {
             #[cfg(feature = "ha")]
             ha_manager.clone(),
         ));
-        // Build the auth config with Operator-scoped tokens from `auth_tokens`
-        // and Admin-scoped tokens from `admin_tokens`. Separating the two
-        // ensures the call-control path (which uses operator tokens) cannot
-        // trigger cluster-disrupting admin operations (audit finding C6).
-        let mut scoped_tokens: Vec<middleware::auth::Token> = config
-            .auth_tokens
-            .iter()
-            .cloned()
-            .map(middleware::auth::Token::operator)
-            .collect();
-        for admin in &config.admin_tokens {
-            scoped_tokens.push(middleware::auth::Token::admin(admin.clone()));
-        }
-        // If no admin tokens are configured and at least one operator token
-        // exists, treat the operator tokens as also admin-capable for
-        // backwards compatibility. Emit a warning so operators notice.
-        if config.admin_tokens.is_empty() && !config.auth_tokens.is_empty() {
-            warn!(
-                "No admin_tokens configured; operator tokens will also satisfy \
-                 Admin-scope endpoints. Configure a separate `admin_tokens` \
-                 list to harden (audit finding C6)."
-            );
-            for op in &config.auth_tokens {
-                scoped_tokens.push(middleware::auth::Token::admin(op.clone()));
-            }
-        }
-        let auth_config = middleware::auth::AuthConfig::from_tokens(scoped_tokens);
-        let rate_limiter = middleware::RateLimiter::new(
-            config.rate_limit_requests_per_window,
-            Duration::from_secs(config.rate_limit_window_secs),
-            config.trusted_proxies.clone(),
-        );
+        let controls = ApiControls {
+            auth: Arc::new(ArcSwap::from_pointee(auth_config(
+                &config.auth_tokens,
+                &config.admin_tokens,
+            ))),
+            rate_limiter: Arc::new(ArcSwap::from_pointee(middleware::RateLimiter::new(
+                config.rate_limit_requests_per_window,
+                Duration::from_secs(config.rate_limit_window_secs),
+                config.trusted_proxies.clone(),
+            ))),
+            cors: Arc::new(ArcSwap::from_pointee(CorsPolicy {
+                enabled: config.enable_cors,
+                origins: config.allowed_origins.clone(),
+            })),
+            trusted_proxies: config.trusted_proxies.clone(),
+            state: state.clone(),
+            tls: Arc::new(parking_lot::Mutex::new(None)),
+        };
 
         Self {
             config,
             state,
-            auth_config,
-            rate_limiter,
+            controls,
             siprec_manager,
             #[cfg(feature = "ha")]
             ha_manager,
         }
+    }
+
+    /// What may be changed while the server runs (`ApiControls`).
+    pub fn controls(&self) -> ApiControls {
+        self.controls.clone()
     }
 
     /// Validate CORS origins are well-formed
@@ -454,9 +444,21 @@ impl ApiServer {
             .with_state(self.state.clone())
             .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)); // 10 MB limit
 
+        // The auth tokens and the rate limiter as they are now, for each
+        // request: set again through [`ApiControls`].
+        let (auth, rate_limiter) = (
+            self.controls.auth.clone(),
+            self.controls.rate_limiter.clone(),
+        );
         let middleware_stack = ServiceBuilder::new()
-            .layer(Extension(self.rate_limiter.clone()))
-            .layer(Extension(self.auth_config.clone()))
+            .layer(axum_middleware::from_fn(
+                move |mut request: axum::extract::Request, next: axum_middleware::Next| {
+                    let extensions = request.extensions_mut();
+                    extensions.insert(auth.load_full().as_ref().clone());
+                    extensions.insert(rate_limiter.load_full().as_ref().clone());
+                    next.run(request)
+                },
+            ))
             .layer(axum_middleware::from_fn(middleware::auth::auth_middleware))
             .layer(axum_middleware::from_fn(
                 middleware::rate_limit::rate_limit_middleware,
@@ -465,13 +467,17 @@ impl ApiServer {
 
         router = router.layer(middleware_stack);
 
-        if self.config.enable_cors {
-            if self.config.allowed_origins.is_empty() {
-                info!("CORS enabled but no allowed origins configured; skipping CORS layer");
-            } else {
-                router = router.layer(middleware::cors_layer(&self.config.allowed_origins));
-            }
-        }
+        // CORS judged per request by the policy as it is now: off, or an
+        // origin not listed, gets no `Access-Control-Allow-Origin`.
+        let cors = self.controls.cors.clone();
+        router = router.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(
+                    move |origin: &axum::http::HeaderValue, _| cors.load().allows(origin),
+                ))
+                .allow_methods(Any)
+                .allow_headers(Any),
+        );
 
         router
     }
@@ -499,6 +505,7 @@ impl ApiServer {
     pub async fn serve(self) -> Result<(), std::io::Error> {
         let router = self.build_router();
         let tls_config = self.tls_config().await?;
+        *self.controls.tls.lock() = tls_config.clone();
 
         info!("Starting Forge API server on {}", self.config.bind_addr);
 
@@ -610,6 +617,7 @@ impl ApiServer {
     ) -> Result<(), std::io::Error> {
         let router = self.build_router();
         let tls_config = self.tls_config().await?;
+        *self.controls.tls.lock() = tls_config.clone();
 
         info!("Starting Forge API server on {}", self.config.bind_addr);
 
@@ -757,5 +765,269 @@ mod tests {
         config.prompts_base_dir = std::env::temp_dir().join("forge-test-prompts");
         let server = ApiServer::new(config).await;
         let _router = server.build_router();
+    }
+
+    #[tokio::test]
+    async fn controls_change_a_built_router() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let mut config = ApiServerConfig::default();
+        let temp_root = std::env::temp_dir().join("forge-test-root-controls");
+        config.recording_root_jail = temp_root.clone();
+        config.recording_base_dir = temp_root.join("recordings");
+        config.prompts_base_dir = std::env::temp_dir().join("forge-test-prompts-controls");
+        config.auth_tokens = vec!["first".to_string()];
+        config.enable_cors = false;
+        let server = ApiServer::new(config).await;
+        let controls = server.controls();
+        let router = server.build_router();
+
+        let get = |token: &str, origin: &str| {
+            let router = router.clone();
+            let request = Request::builder()
+                .uri("/no-such-route")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::ORIGIN, origin)
+                .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    4000,
+                ))))
+                .body(Body::empty())
+                .unwrap();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+        let allowed_origin = |response: &axum::response::Response| {
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+
+        // As built: the first token is taken, CORS is off.
+        let response = get("first", "https://a.example").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(allowed_origin(&response), None);
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // New tokens are taken by the next request; the old one is refused.
+        controls
+            .set_auth(false, &["second".to_string()], &[])
+            .unwrap();
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("first", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Authentication on with no token is refused, keeping what is in use.
+        assert!(controls.set_auth(false, &[], &[]).is_err());
+        assert_eq!(
+            get("first", "https://a.example").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // CORS for a listed origin only.
+        controls
+            .set_cors(true, &["https://a.example".to_string()])
+            .unwrap();
+        assert_eq!(
+            allowed_origin(&get("second", "https://a.example").await).as_deref(),
+            Some("https://a.example")
+        );
+        assert_eq!(
+            allowed_origin(&get("second", "https://b.example").await),
+            None
+        );
+
+        // An origin that is no header value is refused, keeping the policy.
+        assert!(controls
+            .set_cors(true, &["bad\norigin".to_string()])
+            .is_err());
+        assert_eq!(
+            allowed_origin(&get("second", "https://a.example").await).as_deref(),
+            Some("https://a.example")
+        );
+
+        // The rate limit, counting afresh.
+        controls.set_rate_limit(1, Duration::from_secs(60));
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get("second", "https://a.example").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // The AI endpoints and the mixer buffer for rooms made from now on.
+        controls.set_ai_allowed_endpoints(vec!["wss://ai.example".to_string()]);
+        assert_eq!(
+            *server.state.ai_allowed_endpoints.read(),
+            vec!["wss://ai.example".to_string()]
+        );
+        controls.set_mixer_max_buffer_frames(7);
+        assert_eq!(
+            server
+                .state
+                .conference_bridge
+                .mixer_options()
+                .max_buffer_frames,
+            7
+        );
+
+        // No HTTPS listener: nothing to set an identity on.
+        assert!(controls.reload_tls("cert.pem", "key.pem").await.is_err());
+    }
+}
+
+/// The auth config for `auth_tokens` (Operator scope) and `admin_tokens`
+/// (Admin scope). Separating the two ensures the call-control path (which
+/// uses operator tokens) cannot trigger cluster-disrupting admin operations
+/// (audit finding C6). With no admin tokens, the operator tokens are also
+/// admin-capable for backwards compatibility, with a warning so operators
+/// notice. No tokens at all is no authentication.
+fn auth_config(auth_tokens: &[String], admin_tokens: &[String]) -> middleware::auth::AuthConfig {
+    let mut scoped_tokens: Vec<middleware::auth::Token> = auth_tokens
+        .iter()
+        .cloned()
+        .map(middleware::auth::Token::operator)
+        .collect();
+    for admin in admin_tokens {
+        scoped_tokens.push(middleware::auth::Token::admin(admin.clone()));
+    }
+    if admin_tokens.is_empty() && !auth_tokens.is_empty() {
+        warn!(
+            "No admin_tokens configured; operator tokens will also satisfy \
+             Admin-scope endpoints. Configure a separate `admin_tokens` \
+             list to harden (audit finding C6)."
+        );
+        for op in auth_tokens {
+            scoped_tokens.push(middleware::auth::Token::admin(op.clone()));
+        }
+    }
+    middleware::auth::AuthConfig::from_tokens(scoped_tokens)
+}
+
+/// Which origins a browser may call the API from.
+struct CorsPolicy {
+    enabled: bool,
+    origins: Vec<String>,
+}
+
+impl CorsPolicy {
+    fn allows(&self, origin: &axum::http::HeaderValue) -> bool {
+        self.enabled
+            && self
+                .origins
+                .iter()
+                .any(|o| o == "*" || o.as_bytes() == origin.as_bytes())
+    }
+}
+
+/// What may be changed on a running [`ApiServer`], each taken from the next
+/// request, room or TLS handshake on; what is in flight keeps what it
+/// started with. Cheap to clone.
+#[derive(Clone)]
+pub struct ApiControls {
+    auth: Arc<ArcSwap<middleware::auth::AuthConfig>>,
+    rate_limiter: Arc<ArcSwap<middleware::RateLimiter>>,
+    cors: Arc<ArcSwap<CorsPolicy>>,
+    trusted_proxies: Vec<IpAddr>,
+    state: Arc<AppState>,
+    tls: Arc<parking_lot::Mutex<Option<RustlsConfig>>>,
+}
+
+impl ApiControls {
+    /// The bearer tokens, as [`ApiServerConfig`]'s `auth_tokens` and
+    /// `admin_tokens`. Refused, keeping the tokens in use, when
+    /// authentication is on and no token is given.
+    pub fn set_auth(
+        &self,
+        disable_auth: bool,
+        auth_tokens: &[String],
+        admin_tokens: &[String],
+    ) -> Result<(), String> {
+        if !disable_auth && auth_tokens.is_empty() {
+            return Err("API authentication enabled but no auth_tokens configured".to_string());
+        }
+        self.auth
+            .store(Arc::new(auth_config(auth_tokens, admin_tokens)));
+        Ok(())
+    }
+
+    /// Requests allowed per window and client. A new limiter: counts start
+    /// afresh.
+    pub fn set_rate_limit(&self, requests_per_window: usize, window: Duration) {
+        self.rate_limiter
+            .store(Arc::new(middleware::RateLimiter::new(
+                requests_per_window,
+                window,
+                self.trusted_proxies.clone(),
+            )));
+    }
+
+    /// Answer cross-origin requests from `origins` (`*` for any), or none.
+    /// Refused, keeping the policy in use, for an origin that is not a
+    /// header value.
+    pub fn set_cors(&self, enabled: bool, origins: &[String]) -> Result<(), String> {
+        if enabled {
+            ApiServer::validate_cors_origins(origins).map_err(|e| e.to_string())?;
+        }
+        self.cors.store(Arc::new(CorsPolicy {
+            enabled,
+            origins: origins.to_vec(),
+        }));
+        Ok(())
+    }
+
+    /// The AI endpoints a session may stream to.
+    pub fn set_ai_allowed_endpoints(&self, endpoints: Vec<String>) {
+        *self.state.ai_allowed_endpoints.write() = endpoints;
+    }
+
+    /// How many frames a room's mixer buffers per participant, for the
+    /// rooms made from now on.
+    pub fn set_mixer_max_buffer_frames(&self, frames: usize) {
+        let bridge = &self.state.conference_bridge;
+        bridge.set_mixer_options(MixerOptions {
+            max_buffer_frames: frames,
+            ..bridge.mixer_options()
+        });
+    }
+
+    /// Take `config` for the HTTPS listener's next handshakes: for a caller
+    /// that builds and watches its own identity. Refused when the server
+    /// serves no HTTPS.
+    pub fn set_tls_config(&self, config: Arc<rustls::ServerConfig>) -> Result<(), std::io::Error> {
+        match self.tls.lock().as_ref() {
+            Some(tls) => {
+                tls.reload_from_config(config);
+                Ok(())
+            }
+            None => Err(std::io::Error::other("the server serves no HTTPS")),
+        }
+    }
+
+    /// Load the HTTPS listener's certificate and key again, for the next
+    /// handshake (a renewed certificate). Refused when the server serves no
+    /// HTTPS, or the files do not load; the identity in use stays.
+    pub async fn reload_tls(
+        &self,
+        cert: impl AsRef<std::path::Path>,
+        key: impl AsRef<std::path::Path>,
+    ) -> Result<(), std::io::Error> {
+        let tls = self.tls.lock().clone();
+        match tls {
+            Some(tls) => tls.reload_from_pem_file(cert, key).await,
+            None => Err(std::io::Error::other("the server serves no HTTPS")),
+        }
     }
 }
