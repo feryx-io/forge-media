@@ -765,6 +765,21 @@ impl PeerConnection {
 
     // ------------------------------------------------------------ candidates
 
+    /// Say how the SRTP keys are derived from what DTLS exports
+    /// ([`Transport::set_srtp_keying_transform`](crate::transport::Transport::set_srtp_keying_transform)):
+    /// before the DTLS handshake completes, or at any time before media
+    /// flows on a connection configured with
+    /// [`TransportConfig::await_keying_transform`](crate::TransportConfig::await_keying_transform).
+    pub fn set_srtp_keying_transform(
+        &self,
+        transform: Option<crate::KeyingTransform>,
+    ) -> Result<()> {
+        self.transport
+            .as_ref()
+            .ok_or_else(|| WebRtcError::InvalidState("no transport yet".into()))?
+            .set_srtp_keying_transform(transform)
+    }
+
     /// Add a remote ICE candidate received over signalling.
     pub async fn add_ice_candidate(&mut self, candidate: IceCandidate) -> Result<()> {
         let t = self.ensure_transport().await?;

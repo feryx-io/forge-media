@@ -61,7 +61,8 @@ pub use peer::{
 };
 pub use sdp::{Direction, NegotiatedVideo, MID_EXTENSION_URI};
 pub use transport::{
-    DemuxConfig, IceRole, MediaKind, PayloadMapping, TransportConfig, TransportEvent, VideoStream,
+    DemuxConfig, IceRole, KeyingTransform, MediaKind, PayloadMapping, TransportConfig,
+    TransportEvent, VideoStream,
 };
 
 use thiserror::Error;

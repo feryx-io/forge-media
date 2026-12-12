@@ -90,6 +90,34 @@ pub struct SrtpKeyMaterial {
 }
 
 impl SrtpKeyMaterial {
+    /// Divide DTLS-SRTP keying material (RFC 5764 §4.2:
+    /// `client_key | server_key | client_salt | server_salt`) into the
+    /// client's and the server's write keys for `profile`.
+    ///
+    /// Fails when `keying_material` is not exactly
+    /// `2 × (key_len + salt_len)` bytes for the profile.
+    pub fn pair_from_keying_material(
+        keying_material: &[u8],
+        profile: SrtpProfile,
+    ) -> forge_core::Result<(SrtpKeyMaterial, SrtpKeyMaterial)> {
+        let (key_len, salt_len) = (profile.master_key_len(), profile.master_salt_len());
+        if keying_material.len() != 2 * (key_len + salt_len) {
+            return Err(forge_core::ForgeError::Internal(format!(
+                "SRTP keying material is {} bytes; {:?} takes {}",
+                keying_material.len(),
+                profile,
+                2 * (key_len + salt_len)
+            )));
+        }
+        let (keys, salts) = keying_material.split_at(2 * key_len);
+        let side = |n: usize| SrtpKeyMaterial {
+            master_key: keys[n * key_len..(n + 1) * key_len].to_vec(),
+            master_salt: salts[n * salt_len..(n + 1) * salt_len].to_vec(),
+            profile,
+        };
+        Ok((side(0), side(1)))
+    }
+
     /// Create new key material
     pub fn new(master_key: Vec<u8>, master_salt: Vec<u8>, profile: SrtpProfile) -> Result<Self> {
         // Validate key lengths
