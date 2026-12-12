@@ -227,6 +227,29 @@ pub enum IceRole {
     Controlled,
 }
 
+/// Derives the SRTP keying material from what DTLS exports
+/// ([`Transport::set_srtp_keying_transform`]): given RFC 5764 §4.2's
+/// keying material, returns as many bytes to use in its place.
+pub type KeyingTransform = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
+
+/// What protects a connection's media, as its handshake negotiated it
+/// ([`Transport::media_security`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSecurity {
+    /// The DTLS version, as OpenSSL names it (`DTLSv1.2`).
+    pub dtls_version: String,
+    /// The DTLS cipher suite, as OpenSSL names it
+    /// (`ECDHE-ECDSA-AES256-GCM-SHA384`): how the handshake's keys were
+    /// agreed and authenticated.
+    pub dtls_cipher: String,
+    /// The SRTP protection profile, by its registered name
+    /// (`SRTP_AEAD_AES_256_GCM`): what encrypts the media packets.
+    pub srtp_profile: &'static str,
+    /// The SRTP keys were derived through the application's
+    /// [`KeyingTransform`], not taken from the DTLS export as it is.
+    pub keys_transformed: bool,
+}
+
 /// Transport tunables.
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -298,6 +321,18 @@ pub struct TransportConfig {
     /// which the OS still assigns; with no TURN servers configured
     /// there is exactly one socket and this is its port.
     pub local_port: u16,
+    /// Hold the SRTP keys back until the application has said how to
+    /// derive them ([`Transport::set_srtp_keying_transform`]).
+    ///
+    /// `false` (the default): the keys are RFC 5764's, installed when the
+    /// DTLS handshake completes, unless a transform was set before that.
+    /// `true`: a handshake that completes before
+    /// `set_srtp_keying_transform` was called waits for it, and no media
+    /// is sent or accepted meanwhile; one that waits past `dtls_timeout`
+    /// (counted from the handshake's start) fails. For an application that agrees part
+    /// of the key in its signalling and may learn it after the handshake
+    /// has begun.
+    pub await_keying_transform: bool,
 }
 
 impl Default for TransportConfig {
@@ -317,6 +352,7 @@ impl Default for TransportConfig {
             event_capacity: 512,
             rtcp_interval: Duration::from_secs(1),
             local_port: 0,
+            await_keying_transform: false,
         }
     }
 }
@@ -388,6 +424,13 @@ struct Inner {
     last_dtls_timer: Instant,
 
     srtp: Option<SrtpContext>,
+    /// How the application derives the SRTP keying material from the
+    /// DTLS export; `Some(None)` is its word that the export is used as it is.
+    keying_transform: Option<Option<KeyingTransform>>,
+    /// The handshake completed and waits for `keying_transform`.
+    keys_awaited: bool,
+    /// What the handshake negotiated, once the SRTP keys are installed.
+    security: Option<MediaSecurity>,
     /// Our audio SSRC (the one an RR is sent from).
     ssrc: u32,
     /// Our video SSRC (the camera's section).
@@ -1138,9 +1181,35 @@ impl Inner {
             .dtls
             .as_ref()
             .ok_or_else(|| WebRtcError::InvalidState("no DTLS connection".into()))?;
-        let (client_keys, server_keys) = dtls
-            .export_srtp_keys()
+        if self.keying_transform.is_none() && self.cfg.await_keying_transform {
+            debug!("DTLS complete; SRTP keys await the application's keying transform");
+            self.keys_awaited = true;
+            return Ok(());
+        }
+        self.keys_awaited = false;
+        let (mut keying_material, profile) = dtls
+            .export_srtp_keying_material()
             .map_err(|e| WebRtcError::DtlsError(e.to_string()))?;
+        let transformed = match self.keying_transform.take().flatten() {
+            Some(transform) => {
+                let len = keying_material.len();
+                keying_material = transform(keying_material);
+                if keying_material.len() != len {
+                    return Err(WebRtcError::InvalidState(format!(
+                        "the SRTP keying transform returned {} bytes for {len}",
+                        keying_material.len()
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
+        let (client_keys, server_keys) =
+            forge_rtp::SrtpKeyMaterial::pair_from_keying_material(&keying_material, profile)
+                .map_err(|e| WebRtcError::DtlsError(e.to_string()))?;
+        if transformed {
+            info!("SRTP keys derived through the application's keying transform");
+        }
         let (local, remote) = match dtls.role() {
             DtlsRole::Client => (client_keys, server_keys),
             DtlsRole::Server => (server_keys, client_keys),
@@ -1150,6 +1219,14 @@ impl Inner {
             dtls.role(),
             local.profile
         );
+        self.security = dtls
+            .negotiated()
+            .map(|(dtls_version, dtls_cipher)| MediaSecurity {
+                dtls_version,
+                dtls_cipher,
+                srtp_profile: profile.name(),
+                keys_transformed: transformed,
+            });
         self.srtp = Some(SrtpContext::with_keys(local, remote));
         self.set_state(ConnectionState::Connected);
         self.emit(TransportEvent::Connected);
@@ -1479,6 +1556,9 @@ impl Transport {
             dtls_started_at: None,
             last_dtls_timer: Instant::now(),
             srtp: None,
+            keying_transform: None,
+            keys_awaited: false,
+            security: None,
             ssrc,
             video_ssrc,
             content_ssrc,
@@ -1708,6 +1788,44 @@ impl Transport {
             self.route_relay_remote(c);
         }
         Ok(())
+    }
+
+    /// Say how the SRTP keys are derived from what DTLS exports, once.
+    ///
+    /// `Some(transform)` is given the keying material of RFC 5764 §4.2
+    /// (`client_key | server_key | client_salt | server_salt` for the
+    /// negotiated profile) and returns as many bytes, which are divided
+    /// the same way into the SRTP keys: for an application whose peers
+    /// agree further secret material in their signalling and mix it in.
+    /// `None` says the export is used unchanged, which releases a
+    /// transport made with [`TransportConfig::await_keying_transform`].
+    ///
+    /// Call it before the DTLS handshake completes, or set
+    /// `await_keying_transform` so that a handshake that completes first
+    /// waits. Once the keys are installed it is refused: both sides must
+    /// derive the same keys, and media already flowed under the others.
+    pub fn set_srtp_keying_transform(&self, transform: Option<KeyingTransform>) -> Result<()> {
+        let mut g = self.inner.lock();
+        if g.srtp.is_some() {
+            return Err(WebRtcError::InvalidState(
+                "the SRTP keys are already installed".into(),
+            ));
+        }
+        g.keying_transform = Some(transform);
+        if g.keys_awaited {
+            if let Err(e) = g.finish_dtls() {
+                g.fail(format!("DTLS: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What protects this connection's media: the DTLS version and cipher
+    /// suite and the SRTP profile the handshake negotiated, and whether the
+    /// keys went through a [`KeyingTransform`]. `None` until the SRTP keys
+    /// are installed.
+    pub fn media_security(&self) -> Option<MediaSecurity> {
+        self.inner.lock().security.clone()
     }
 
     /// Add a trickled remote candidate.
