@@ -232,6 +232,24 @@ pub enum IceRole {
 /// keying material, returns as many bytes to use in its place.
 pub type KeyingTransform = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
 
+/// What protects a connection's media, as its handshake negotiated it
+/// ([`Transport::media_security`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSecurity {
+    /// The DTLS version, as OpenSSL names it (`DTLSv1.2`).
+    pub dtls_version: String,
+    /// The DTLS cipher suite, as OpenSSL names it
+    /// (`ECDHE-ECDSA-AES256-GCM-SHA384`): how the handshake's keys were
+    /// agreed and authenticated.
+    pub dtls_cipher: String,
+    /// The SRTP protection profile, by its registered name
+    /// (`SRTP_AEAD_AES_256_GCM`): what encrypts the media packets.
+    pub srtp_profile: &'static str,
+    /// The SRTP keys were derived through the application's
+    /// [`KeyingTransform`], not taken from the DTLS export as it is.
+    pub keys_transformed: bool,
+}
+
 /// Transport tunables.
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -411,6 +429,8 @@ struct Inner {
     keying_transform: Option<Option<KeyingTransform>>,
     /// The handshake completed and waits for `keying_transform`.
     keys_awaited: bool,
+    /// What the handshake negotiated, once the SRTP keys are installed.
+    security: Option<MediaSecurity>,
     /// Our audio SSRC (the one an RR is sent from).
     ssrc: u32,
     /// Our video SSRC (the camera's section).
@@ -1199,6 +1219,14 @@ impl Inner {
             dtls.role(),
             local.profile
         );
+        self.security = dtls
+            .negotiated()
+            .map(|(dtls_version, dtls_cipher)| MediaSecurity {
+                dtls_version,
+                dtls_cipher,
+                srtp_profile: profile.name(),
+                keys_transformed: transformed,
+            });
         self.srtp = Some(SrtpContext::with_keys(local, remote));
         self.set_state(ConnectionState::Connected);
         self.emit(TransportEvent::Connected);
@@ -1530,6 +1558,7 @@ impl Transport {
             srtp: None,
             keying_transform: None,
             keys_awaited: false,
+            security: None,
             ssrc,
             video_ssrc,
             content_ssrc,
@@ -1789,6 +1818,14 @@ impl Transport {
             }
         }
         Ok(())
+    }
+
+    /// What protects this connection's media: the DTLS version and cipher
+    /// suite and the SRTP profile the handshake negotiated, and whether the
+    /// keys went through a [`KeyingTransform`]. `None` until the SRTP keys
+    /// are installed.
+    pub fn media_security(&self) -> Option<MediaSecurity> {
+        self.inner.lock().security.clone()
     }
 
     /// Add a trickled remote candidate.

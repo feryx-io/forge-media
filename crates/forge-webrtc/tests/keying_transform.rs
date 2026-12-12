@@ -101,6 +101,13 @@ async fn the_same_transform_on_both_sides_carries_media() {
     audio_both_ways(&caller, &callee, &mut caller_events, &mut callee_events).await;
     // once the keys are in, they are not derived again
     assert!(caller.set_srtp_keying_transform(mix(1)).is_err());
+    // both sides say the same of what protects the media
+    let security = caller.media_security().expect("known once the keys are in");
+    assert_eq!(Some(&security), callee.media_security().as_ref());
+    assert_eq!(security.dtls_version, "DTLSv1.2");
+    assert!(security.dtls_cipher.starts_with("ECDHE-"), "{security:?}");
+    assert_eq!(security.srtp_profile, "SRTP_AEAD_AES_256_GCM");
+    assert!(security.keys_transformed);
 }
 
 #[tokio::test]
@@ -198,4 +205,6 @@ async fn none_releases_a_waiting_connection_with_the_plain_keys() {
     )
     .await;
     audio_both_ways(&caller, &callee, &mut caller_events, &mut callee_events).await;
+    let security = caller.media_security().expect("known once the keys are in");
+    assert!(!security.keys_transformed, "{security:?}");
 }

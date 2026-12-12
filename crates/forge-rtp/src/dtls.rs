@@ -626,6 +626,21 @@ impl DtlsConnection {
         Ok((key_material, profile))
     }
 
+    /// The protocol version and cipher suite the handshake negotiated, as
+    /// OpenSSL names them (`("DTLSv1.2", "ECDHE-ECDSA-AES256-GCM-SHA384")`).
+    /// `None` until the handshake has completed.
+    #[cfg(feature = "dtls")]
+    pub fn negotiated(&self) -> Option<(String, String)> {
+        if self.state != DtlsState::Connected {
+            return None;
+        }
+        let cipher = self.ssl.current_cipher()?;
+        Some((
+            self.ssl.version_str().to_string(),
+            cipher.name().to_string(),
+        ))
+    }
+
     /// Drive DTLS retransmission (RFC 6347 §4.2.4) when no packet has
     /// arrived for a while. With memory BIOs OpenSSL cannot run its own
     /// timer, so the owner of the socket calls this periodically during
