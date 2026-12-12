@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **forge-webrtc 0.12.1, forge-rtp 0.9.1 — a connection says what protects
+  its media.** `PeerConnection::media_security` (and the same on `Transport`)
+  returns a `MediaSecurity` once the SRTP keys are installed: the DTLS version
+  and cipher suite as OpenSSL names them, the SRTP protection profile by its
+  registered name, and whether the keys went through a keying transform. It is
+  for an application that shows its user how a call is encrypted. In
+  forge-rtp, `DtlsConnection::negotiated` gives the version and cipher suite
+  and `SrtpProfile::name` the profile's name.
+
 - **forge-webrtc 0.12.0, forge-rtp 0.9.0 — an application can derive the SRTP
   keys from the DTLS export and something of its own.**
   `PeerConnection::set_srtp_keying_transform` (and the same on `Transport`)

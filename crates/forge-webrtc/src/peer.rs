@@ -780,6 +780,15 @@ impl PeerConnection {
             .set_srtp_keying_transform(transform)
     }
 
+    /// What protects the connection's media: the DTLS version and cipher
+    /// suite and the SRTP profile the handshake negotiated, and whether the
+    /// keys went through a keying transform
+    /// ([`set_srtp_keying_transform`](Self::set_srtp_keying_transform)).
+    /// `None` until the SRTP keys are installed.
+    pub fn media_security(&self) -> Option<crate::MediaSecurity> {
+        self.transport.as_ref()?.media_security()
+    }
+
     /// Add a remote ICE candidate received over signalling.
     pub async fn add_ice_candidate(&mut self, candidate: IceCandidate) -> Result<()> {
         let t = self.ensure_transport().await?;

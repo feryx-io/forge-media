@@ -30,6 +30,17 @@ pub enum SrtpProfile {
 }
 
 impl SrtpProfile {
+    /// The profile's registered name (IANA "DTLS-SRTP Protection Profiles"),
+    /// for showing what a connection negotiated.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SrtpProfile::Aes128CmHmacSha1_80 => "SRTP_AES128_CM_HMAC_SHA1_80",
+            SrtpProfile::Aes128CmHmacSha1_32 => "SRTP_AES128_CM_HMAC_SHA1_32",
+            SrtpProfile::AeadAes128Gcm => "SRTP_AEAD_AES_128_GCM",
+            SrtpProfile::AeadAes256Gcm => "SRTP_AEAD_AES_256_GCM",
+        }
+    }
+
     /// Get the master key length for this profile
     pub fn master_key_len(&self) -> usize {
         match self {
