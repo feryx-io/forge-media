@@ -1690,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "forge-engine"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-13.1] — workspace release
+
+**Crate versions:** forge-engine **0.8.2** (was 0.8.1); since the last
+headed release (2026-11-22) also forge-api **0.8.0** (was 0.6.0),
+forge-conference **0.25.0** (was 0.23.0), forge-rtp **0.10.0** (was 0.8.1)
+and forge-webrtc **0.12.1** (was 0.11.0), tagged on the way as v2026.12.12.1,
+v2026.12.12.2 and v2026.12.13. Every crate: bcg729-sys 0.1.0,
+forge-ai-stream 0.2.0, forge-api 0.8.0, forge-bfcp 0.1.1, forge-bwe 0.1.1,
+forge-codecs 0.3.0, forge-conference 0.25.0, forge-core 0.2.2, forge-dtmf
+0.2.1, forge-engine 0.8.2, forge-ha 0.3.0, forge-hep 0.1.0, forge-ice 0.3.0,
+forge-injection 0.2.0, forge-kernel 0.2.0, forge-kernel-ebpf 0.2.0,
+forge-mixer 0.6.0, forge-mp4 0.2.0, forge-recorder 0.2.1, forge-resampler
+0.2.0, forge-rtmp 0.1.0, forge-rtp 0.10.0, forge-sdp 0.3.0, forge-siprec
+0.2.2, forge-storage 0.2.0, forge-transcoder 0.2.0, forge-transcription
+0.2.0, forge-vad 0.2.0, forge-video 0.6.1, forge-video-codecs 0.1.4,
+forge-video-hw 0.3.0, forge-webm 0.1.0, forge-webrtc 0.12.1,
+forge-sip-server 0.1.0, forge-test-daemon 0.1.0.
+
+### Fixed
+
+- **forge-engine 0.8.2 — a call recording at its own rate.** Each leg's
+  decoded audio is resampled to the recording's sample rate before the two
+  are mixed. A leg whose codec decodes to another rate than the file's (a
+  G.722 phone, 16 kHz, recorded into an 8 kHz WAV) was written unconverted,
+  so the recording played at half speed, an octave down.
+
 ### Added
 
 - **forge-rtp 0.10.0, forge-api 0.8.0, forge-conference 0.25.0 — a running

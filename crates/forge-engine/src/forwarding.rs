@@ -495,7 +495,16 @@ impl ForwardingEngine {
                 };
                 let mixer = session.recording_mixer();
                 let mut mixer_guard = mixer.lock().await;
-                mixer_guard.push(call_id, recording_side, &pcm_samples, recorder);
+                mixer_guard.push(
+                    call_id,
+                    recording_side,
+                    &pcm_samples,
+                    MediaSession::codec_audio_sample_rate(
+                        sender_codec.codec,
+                        sender_codec.clock_rate,
+                    ),
+                    recorder,
+                );
             }
 
             // Audio tap for AI integration

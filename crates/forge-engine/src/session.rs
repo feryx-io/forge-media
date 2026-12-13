@@ -3111,8 +3111,12 @@ impl MediaSession {
             return Err(ForgeError::Internal("Recording already enabled".into()));
         }
 
-        // Reset mixer state so we don't carry buffered frames between recordings
-        self.recording_mixer.lock().await.reset();
+        // Reset mixer state so we don't carry buffered frames between
+        // recordings, and resample every leg to the file's rate.
+        self.recording_mixer
+            .lock()
+            .await
+            .reset_for(format.sample_rate);
 
         // Create recorder
         let recorder = forge_recorder::AudioRecorder::new(path, format)
@@ -3608,6 +3612,14 @@ pub(crate) struct RecordingMixer {
     /// How many samples go in one written frame, taken from the first
     /// frame pushed (a leg's packet, whatever its codec decodes to).
     frame: usize,
+    /// The recording's sample rate: each leg's audio is resampled to it
+    /// before it is mixed, so a G.722 leg (16 kHz) is not written into an
+    /// 8 kHz file at half speed. 0 until a recording starts: as delivered.
+    rate: u32,
+    /// Each side's resampler, with the rate it takes, while that side's
+    /// codec decodes to another rate than the recording's.
+    resample_a: Option<(u32, forge_resampler::Resampler)>,
+    resample_b: Option<(u32, forge_resampler::Resampler)>,
 }
 
 /// How long one side must have been quiet before the other is written
@@ -3629,16 +3641,48 @@ impl Default for RecordingMixer {
             last_a: now,
             last_b: now,
             frame: 0,
+            rate: 0,
+            resample_a: None,
+            resample_b: None,
         }
     }
 }
 
 impl RecordingMixer {
-    /// Drop whatever is held.
+    /// Drop whatever is held, for a recording written at `rate` Hz.
     ///
     /// Called when starting a new recording to ensure clean state.
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    pub fn reset_for(&mut self, rate: u32) {
+        *self = Self {
+            rate,
+            ..Self::default()
+        };
+    }
+
+    /// `samples` decoded at `input_rate` Hz, at the recording's rate.
+    fn at_rate(&mut self, side: RecordingSide, samples: &[i16], input_rate: u32) -> Vec<i16> {
+        if self.rate == 0 || input_rate == 0 || input_rate == self.rate {
+            return samples.to_vec();
+        }
+        let rate = self.rate;
+        let slot = match side {
+            RecordingSide::A => &mut self.resample_a,
+            RecordingSide::B => &mut self.resample_b,
+        };
+        if slot.as_ref().is_none_or(|(from, _)| *from != input_rate) {
+            match forge_resampler::Resampler::new(input_rate, rate, 1) {
+                Ok(resampler) => *slot = Some((input_rate, resampler)),
+                Err(e) => {
+                    tracing::warn!(input_rate, rate, "Recording not resampled: {}", e);
+                    return samples.to_vec();
+                }
+            }
+        }
+        let (_, resampler) = slot.as_mut().expect("set above");
+        resampler.resample(samples).unwrap_or_else(|e| {
+            tracing::warn!(input_rate, rate, "Recording not resampled: {}", e);
+            samples.to_vec()
+        })
     }
 
     /// Write what is still held to the recorder, the two sides mixed.
@@ -3667,6 +3711,8 @@ impl RecordingMixer {
     /// - `call_id`: For logging context
     /// - `side`: Which participant sent this frame
     /// - `samples`: PCM audio samples (16-bit signed)
+    /// - `input_rate`: The rate `samples` were decoded at, resampled to the
+    ///   recording's
     /// - `recorder`: The active audio recorder
     ///
     /// # Notes
@@ -3678,9 +3724,15 @@ impl RecordingMixer {
         call_id: &CallId,
         side: RecordingSide,
         samples: &[i16],
+        input_rate: u32,
         recorder: &forge_recorder::AudioRecorder,
     ) {
-        for frame in self.push_at(side, samples, Instant::now()) {
+        let samples = self.at_rate(side, samples, input_rate);
+        if self.rate > 0 && self.frame == 0 {
+            // 20 ms at the recording's rate, whatever the legs' packets hold.
+            self.frame = (self.rate / 50) as usize;
+        }
+        for frame in self.push_at(side, &samples, Instant::now()) {
             if let Err(e) = recorder.write_samples(&frame) {
                 tracing::warn!(
                     call_id = %call_id.0,
@@ -4124,6 +4176,32 @@ mod tests {
 
     /// A late packet keeps its place, a wrap of the source's timestamp is
     /// a step like any other, and an uneven ratio does not drift.
+    #[test]
+    fn a_recording_takes_each_leg_at_its_own_rate() {
+        // A G.722 leg decodes to 16 kHz; written into an 8 kHz recording
+        // unconverted it played at half speed, an octave down.
+        let mut mix = RecordingMixer::default();
+        mix.reset_for(8_000);
+        let tone: Vec<i16> = (0..320)
+            .map(|i| ((i as f32 * std::f32::consts::TAU * 440.0 / 16_000.0).sin() * 8_000.0) as i16)
+            .collect();
+        let wide: usize = (0..50)
+            .map(|_| mix.at_rate(RecordingSide::A, &tone, 16_000).len())
+            .sum();
+        assert!(
+            (160 * 50 - 64..=160 * 50).contains(&wide),
+            "a second of 16 kHz became {wide} samples at 8 kHz"
+        );
+        // A narrowband leg passes as it is.
+        assert_eq!(
+            mix.at_rate(RecordingSide::B, &[7; 160], 8_000),
+            vec![7; 160]
+        );
+        // No rate set: as delivered.
+        let mut plain = RecordingMixer::default();
+        assert_eq!(plain.at_rate(RecordingSide::A, &tone, 16_000).len(), 320);
+    }
+
     #[test]
     fn a_transcoded_timestamp_keeps_its_spacing() {
         let mut map = TimestampMap::default();
