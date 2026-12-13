@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **forge-engine 0.8.2 — a call recording at its own rate.** Each leg's
+  decoded audio is resampled to the recording's sample rate before the two
+  are mixed. A leg whose codec decodes to another rate than the file's (a
+  G.722 phone, 16 kHz, recorded into an 8 kHz WAV) was written unconverted,
+  so the recording played at half speed, an octave down.
+
 ### Added
 
 - **forge-rtp 0.10.0, forge-api 0.8.0, forge-conference 0.25.0 — a running
