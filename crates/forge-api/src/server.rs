@@ -103,10 +103,25 @@ impl Default for ApiServerConfig {
 }
 
 /// API server
+/// Serves the HTTP listener in place of the server's own serving
+/// ([`ApiServer::with_http_serve`]): given the bound listener, the router,
+/// and a future that resolves when the server shuts down.
+pub type HttpServe = Box<
+    dyn FnOnce(
+            TcpListener,
+            axum::Router,
+            std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), std::io::Error>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 pub struct ApiServer {
     config: ApiServerConfig,
     state: Arc<AppState>,
     controls: ApiControls,
+    http_serve: Option<HttpServe>,
     #[allow(dead_code)]
     siprec_manager: Option<forge_siprec::SiprecManager>,
     #[cfg(feature = "ha")]
@@ -315,6 +330,7 @@ impl ApiServer {
             config,
             state,
             controls,
+            http_serve: None,
             siprec_manager,
             #[cfg(feature = "ha")]
             ha_manager,
@@ -324,6 +340,17 @@ impl ApiServer {
     /// What may be changed while the server runs (`ApiControls`).
     pub fn controls(&self) -> ApiControls {
         self.controls.clone()
+    }
+
+    /// Serves the HTTP listener with `serve` rather than the server's own
+    /// `axum::serve`: for a caller that moves the listener while running.
+    /// It is given the listener bound on `bind_addr`, the router (to be
+    /// served with `into_make_service_with_connect_info::<SocketAddr>`),
+    /// and a future that resolves at shutdown. HTTPS and the admin listener
+    /// are served as before.
+    pub fn with_http_serve(mut self, serve: HttpServe) -> Self {
+        self.http_serve = Some(serve);
+        self
     }
 
     /// Validate CORS origins are well-formed
@@ -502,7 +529,7 @@ impl ApiServer {
     ///
     /// This will bind to the configured address and start serving requests.
     /// The server will run until the process is terminated.
-    pub async fn serve(self) -> Result<(), std::io::Error> {
+    pub async fn serve(mut self) -> Result<(), std::io::Error> {
         let router = self.build_router();
         let tls_config = self.tls_config().await?;
         *self.controls.tls.lock() = tls_config.clone();
@@ -530,17 +557,22 @@ impl ApiServer {
             self.config.bind_addr
         );
 
-        let http_server = {
-            let router = router.clone();
-            async move {
-                axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                .map_err(|e| {
-                    error!("HTTP server error: {}", e);
-                    std::io::Error::new(std::io::ErrorKind::Other, e)
+        let http_server: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), std::io::Error>> + Send>,
+        > = match self.http_serve.take() {
+            Some(serve) => serve(listener, router.clone(), Box::pin(std::future::pending())),
+            None => {
+                let router = router.clone();
+                Box::pin(async move {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        error!("HTTP server error: {}", e);
+                        std::io::Error::new(std::io::ErrorKind::Other, e)
+                    })
                 })
             }
         };
@@ -612,7 +644,7 @@ impl ApiServer {
     ///
     /// The server will shut down gracefully when the shutdown signal is received.
     pub async fn serve_with_shutdown(
-        self,
+        mut self,
         shutdown_signal: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<(), std::io::Error> {
         let router = self.build_router();
@@ -648,21 +680,29 @@ impl ApiServer {
             shutdown_task.notify_waiters();
         });
 
-        let http_server = {
-            let router = router.clone();
-            let shutdown = shutdown_notify.clone();
-            async move {
-                axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move {
-                    shutdown.notified().await;
-                })
-                .await
-                .map_err(|e| {
-                    error!("HTTP server error: {}", e);
-                    std::io::Error::new(std::io::ErrorKind::Other, e)
+        let http_server: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), std::io::Error>> + Send>,
+        > = match self.http_serve.take() {
+            Some(serve) => {
+                let shutdown = shutdown_notify.clone().notified_owned();
+                serve(listener, router.clone(), Box::pin(shutdown))
+            }
+            None => {
+                let router = router.clone();
+                let shutdown = shutdown_notify.clone();
+                Box::pin(async move {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        shutdown.notified().await;
+                    })
+                    .await
+                    .map_err(|e| {
+                        error!("HTTP server error: {}", e);
+                        std::io::Error::new(std::io::ErrorKind::Other, e)
+                    })
                 })
             }
         };
@@ -765,6 +805,81 @@ mod tests {
         config.prompts_base_dir = std::env::temp_dir().join("forge-test-prompts");
         let server = ApiServer::new(config).await;
         let _router = server.build_router();
+    }
+
+    fn test_config(name: &str) -> ApiServerConfig {
+        let mut config = ApiServerConfig::default();
+        let temp_root = std::env::temp_dir().join(format!("forge-test-root-{name}"));
+        config.recording_root_jail = temp_root.clone();
+        config.recording_base_dir = temp_root.join("recordings");
+        config.prompts_base_dir = std::env::temp_dir().join(format!("forge-test-prompts-{name}"));
+        config.disable_auth = true;
+        config
+    }
+
+    #[tokio::test]
+    async fn the_port_range_is_set_while_running() {
+        let server = ApiServer::new(test_config("ports")).await;
+        let controls = server.controls();
+        let pool = server.state.session_manager.port_pool();
+        controls.set_port_range(42000, 42100).await.unwrap();
+        assert_eq!(pool.config().min_port, 42000);
+        assert_eq!(pool.available_count().await, 50);
+        assert!(
+            controls.set_port_range(42000, 42010).await.is_err(),
+            "too small: refused"
+        );
+        assert_eq!(pool.config().min_port, 42000, "the range in use is kept");
+    }
+
+    #[tokio::test]
+    async fn the_http_listener_is_served_by_the_callers_serve() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut config = test_config("http-serve");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        config.bind_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = ApiServer::new(config.clone())
+            .await
+            .with_http_serve(Box::new({
+                let served = Arc::clone(&served);
+                move |listener, router, shutdown| {
+                    served.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        axum::serve(
+                            listener,
+                            router.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(shutdown)
+                        .await
+                    })
+                }
+            }));
+        let task = tokio::spawn(server.serve_with_shutdown(async move {
+            let _ = stop_rx.await;
+        }));
+        let mut answer = String::new();
+        for _ in 0..50 {
+            if let Ok(mut s) = tokio::net::TcpStream::connect(config.bind_addr).await {
+                s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                s.read_to_string(&mut answer).await.unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let _ = stop_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the caller's serve ends at shutdown")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -946,6 +1061,20 @@ pub struct ApiControls {
 }
 
 impl ApiControls {
+    /// The RTP port range sessions are given ports from, as
+    /// [`ApiServerConfig`]'s `port_range_min` and `port_range_max`: taken
+    /// by the next session. Ports held by sessions stay theirs. Refused,
+    /// keeping the range in use, when it is not a valid range.
+    pub async fn set_port_range(&self, min: u16, max: u16) -> Result<(), String> {
+        let config = PortPoolConfig::new(min, max).map_err(|e| e.to_string())?;
+        self.state
+            .session_manager
+            .port_pool()
+            .set_range(config)
+            .await;
+        Ok(())
+    }
+
     /// The bearer tokens, as [`ApiServerConfig`]'s `auth_tokens` and
     /// `admin_tokens`. Refused, keeping the tokens in use, when
     /// authentication is on and no token is given.
