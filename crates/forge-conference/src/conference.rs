@@ -1953,10 +1953,10 @@ impl Drop for ConferenceRoom {
 pub struct ConferenceBridge {
     /// Map of active conference rooms
     rooms: Arc<DashMap<RoomId, Arc<ConferenceRoom>>>,
-    /// Default audio format for new rooms
-    default_format: AudioFormat,
-    /// Default frame size for mixing
-    default_frame_size: usize,
+    /// Default audio format and mixing frame size for new rooms: set again
+    /// by [`ConferenceBridge::set_room_format`], taken by the rooms made
+    /// after.
+    room_format: parking_lot::RwLock<(AudioFormat, usize)>,
     /// Mixer options to apply to new rooms: set again by
     /// [`ConferenceBridge::set_mixer_options`], taken by the rooms made after.
     mixer_options: parking_lot::RwLock<forge_mixer::MixerOptions>,
@@ -1979,8 +1979,7 @@ impl ConferenceBridge {
 
         Ok(Self {
             rooms: Arc::new(DashMap::new()),
-            default_format,
-            default_frame_size,
+            room_format: parking_lot::RwLock::new((default_format, default_frame_size)),
             mixer_options: parking_lot::RwLock::new(mixer_options),
         })
     }
@@ -1989,6 +1988,18 @@ impl ConferenceBridge {
     /// open keep theirs.
     pub fn set_mixer_options(&self, mixer_options: forge_mixer::MixerOptions) {
         *self.mixer_options.write() = mixer_options;
+    }
+
+    /// The audio format and mixing frame size rooms are made with from now
+    /// on, unless a room names its own format. Rooms already open keep
+    /// theirs.
+    pub fn set_room_format(&self, format: AudioFormat, frame_size: usize) {
+        *self.room_format.write() = (format, frame_size);
+    }
+
+    /// The audio format and frame size new rooms are made with.
+    pub fn room_format(&self) -> (AudioFormat, usize) {
+        *self.room_format.read()
     }
 
     /// The mixer options new rooms are made with.
@@ -2028,11 +2039,12 @@ impl ConferenceBridge {
                 )));
             }
             dashmap::Entry::Vacant(entry) => {
-                let format = format.unwrap_or(self.default_format);
+                let (default_format, frame_size) = self.room_format();
+                let format = format.unwrap_or(default_format);
                 let room = Arc::new(ConferenceRoom::new(
                     &room_id,
                     format,
-                    self.default_frame_size,
+                    frame_size,
                     self.mixer_options.read().clone(),
                 )?);
                 entry.insert(room.clone());
@@ -2149,6 +2161,26 @@ impl Default for ConferenceBridge {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rooms_made_after_a_new_format_take_it() {
+        let bridge = ConferenceBridge::new(
+            AudioFormat::new(8000, 1, forge_core::AudioCodec::PCM),
+            160,
+            forge_mixer::MixerOptions::default(),
+        )
+        .unwrap();
+        let before = bridge.create_room("before", None).unwrap();
+        bridge.set_room_format(AudioFormat::new(16000, 1, forge_core::AudioCodec::PCM), 320);
+        assert_eq!(bridge.room_format().1, 320);
+        let after = bridge.create_room("after", None).unwrap();
+        assert_eq!(
+            before.format().sample_rate,
+            8000,
+            "an open room keeps its own"
+        );
+        assert_eq!(after.format().sample_rate, 16000);
+    }
+
     use super::*;
     use tempfile::TempDir;
 

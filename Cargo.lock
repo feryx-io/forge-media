@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "forge-api"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "forge-conference"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "bytes",
  "dashmap 6.2.1",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "forge-rtp"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1908,6 +1908,7 @@ dependencies = [
  "metrics",
  "openssl",
  "openssl-sys",
+ "parking_lot 0.13.0",
  "rand 0.10.2",
  "sha1 0.11.0",
  "sha2 0.11.3",

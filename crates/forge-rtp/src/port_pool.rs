@@ -87,8 +87,9 @@ impl PortPair {
 /// Thread-safe port pool for allocating RTP/RTCP port pairs
 #[derive(Clone)]
 pub struct PortPool {
-    config: PortPoolConfig,
     state: Arc<Mutex<PoolState>>,
+    /// The range as it is now: [`PortPool::set_range`] changes it.
+    config: Arc<parking_lot::RwLock<PortPoolConfig>>,
 }
 
 #[derive(Debug)]
@@ -107,12 +108,26 @@ impl PortPool {
         ports.shuffle(&mut rand::rng());
 
         Self {
-            config,
+            config: Arc::new(parking_lot::RwLock::new(config)),
             state: Arc::new(Mutex::new(PoolState {
                 available: ports,
                 allocated: HashSet::new(),
             })),
         }
+    }
+
+    /// Allocates from `config`'s range from now on. The ports allocated
+    /// stay with their sessions; one outside the new range leaves the pool
+    /// when it is freed, and one inside it is not handed out again until
+    /// then.
+    pub async fn set_range(&self, config: PortPoolConfig) {
+        let mut state = self.state.lock().await;
+        let mut available: Vec<u16> = (config.min_port..config.max_port)
+            .filter(|p| p % 2 == 0 && !state.allocated.contains(p))
+            .collect();
+        available.shuffle(&mut rand::rng());
+        state.available = available;
+        *self.config.write() = config;
     }
 
     /// Create a new port pool with pre-allocated ports (for HA recovery)
@@ -153,7 +168,7 @@ impl PortPool {
         );
 
         Ok(Self {
-            config,
+            config: Arc::new(parking_lot::RwLock::new(config)),
             state: Arc::new(Mutex::new(PoolState {
                 available,
                 allocated: allocated_ports,
@@ -241,7 +256,8 @@ impl PortPool {
     ///
     /// This is useful for scenarios where a specific port is required.
     pub async fn allocate_specific(&self, rtp_port: u16) -> Result<PortPair> {
-        if rtp_port < self.config.min_port || rtp_port >= self.config.max_port - 1 {
+        let config = self.config();
+        if rtp_port < config.min_port || rtp_port >= config.max_port - 1 {
             return Err(ForgeError::InvalidConfig(
                 "Port outside of configured range".to_string(),
             ));
@@ -279,7 +295,11 @@ impl PortPool {
     pub async fn deallocate(&self, pair: PortPair) {
         let mut state = self.state.lock().await;
         if state.allocated.remove(&pair.rtp_port) {
-            state.available.push(pair.rtp_port);
+            // Taken out of the pool by a range set since it was handed out.
+            let config = self.config();
+            if pair.rtp_port >= config.min_port && pair.rtp_port < config.max_port {
+                state.available.push(pair.rtp_port);
+            }
         }
     }
 
@@ -300,9 +320,9 @@ impl PortPool {
         self.available_count().await == 0
     }
 
-    /// Get the pool configuration
-    pub fn config(&self) -> &PortPoolConfig {
-        &self.config
+    /// The pool's range as it is now.
+    pub fn config(&self) -> PortPoolConfig {
+        self.config.read().clone()
     }
 
     /// Get list of currently allocated ports (for HA state sync)
@@ -576,5 +596,38 @@ mod tests {
 
         assert_eq!(granted, 30, "capacity 50 minus a floor of 20");
         assert_eq!(pool.available_count().await, floor);
+    }
+
+    #[tokio::test]
+    async fn a_new_range_is_allocated_from_and_old_ports_leave_when_freed() {
+        let pool = PortPool::new(PortPoolConfig::new(30000, 30100).unwrap());
+        let held = pool.allocate().await.unwrap();
+        assert!((30000..30100).contains(&held.rtp_port));
+
+        pool.set_range(PortPoolConfig::new(31000, 31100).unwrap())
+            .await;
+        assert_eq!(pool.config().min_port, 31000);
+        assert_eq!(pool.available_count().await, 50, "the new range alone");
+        let mut taken = Vec::new();
+        for _ in 0..50 {
+            let pair = pool.allocate().await.unwrap();
+            assert!((31000..31100).contains(&pair.rtp_port));
+            taken.push(pair);
+        }
+        assert!(pool.allocate().await.is_err(), "the new range is full");
+
+        // The old port leaves the pool when freed; a new one returns to it.
+        pool.deallocate(held).await;
+        assert_eq!(pool.available_count().await, 0);
+        let freed = taken.pop().unwrap();
+        pool.deallocate(freed).await;
+        assert_eq!(pool.available_count().await, 1);
+
+        // Ports still held in a range set again are not handed out twice.
+        pool.set_range(PortPoolConfig::new(31000, 31100).unwrap())
+            .await;
+        assert_eq!(pool.available_count().await, 1);
+        let again = pool.allocate().await.unwrap();
+        assert!(taken.iter().all(|t| t.rtp_port != again.rtp_port));
     }
 }
