@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **forge-rtp 0.10.0, forge-api 0.8.0 — a running server's RTP range and
-  HTTP listener.** `PortPool::set_range` allocates from a new range from the
+- **forge-rtp 0.10.0, forge-api 0.8.0, forge-conference 0.25.0 — a running
+  server's RTP range, HTTP listener and room format.** `PortPool::set_range` allocates from a new range from the
   next allocation. The ports held by sessions stay theirs: one outside the
   new range leaves the pool when it is freed, and one inside it is not
   handed out twice. `PortPool::config` now returns the range by value, as
@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ApiServer::with_http_serve` hands the bound HTTP listener, the router
   and the shutdown to the caller to serve, so an application can move the
   listener while running. HTTPS and the admin listener are served as
-  before.
+  before. forge-conference 0.25.0's `ConferenceBridge::set_room_format`
+  sets the audio format and mixing frame size of the rooms made from now
+  on (`room_format` reads them); rooms already open keep theirs.
 
 - **forge-api 0.7.0, forge-conference 0.24.1 — a running server's settings
   changed in place.** `ApiServer::controls` returns `ApiControls`, which sets
