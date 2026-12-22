@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **forge-engine 0.8.3 — a peer followed after a NAT rebinding.** A leg
+  that learned its peer's address from its first packet now follows the
+  peer to another port on the same IP once five packets in a row come
+  from it (`FOLLOW_AFTER`), counted as `forge_rtp_latch_moved_total`.
+  Before, it took those packets and kept sending to the old port, which a
+  rebinding NAT has dropped: the phone heard nothing for the rest of the
+  call. A leg whose address an SDP named is not moved, since a peer may
+  send from one port and listen on another. A straggler from the old port
+  starts the count again.
+
 ## [2026-12-13.1] — workspace release
 
 **Crate versions:** forge-engine **0.8.2** (was 0.8.1); since the last

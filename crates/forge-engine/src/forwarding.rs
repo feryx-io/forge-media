@@ -3,6 +3,7 @@
 use crate::media_bridge::{InboundMediaFrame, OutboundMediaRequest};
 use crate::session::{
     LegSockets, MediaSession, Participant, ParticipantLabel, RecordingSide, SessionState,
+    FOLLOW_AFTER,
 };
 use forge_core::{ForgeError, ForgeEvent, Result};
 use forge_rtp::rtcp::RtcpPacket;
@@ -1064,6 +1065,12 @@ impl ForwardingEngine {
     /// (a NAT rebinding), or — while its address is unknown — from
     /// wherever its latch allows, learning the address from it. Anything
     /// else is a stranger on this leg's port and is dropped.
+    ///
+    /// A leg that learned its address follows its peer to the new port
+    /// once [`FOLLOW_AFTER`] packets in a row come from it: after a NAT
+    /// rebinding the old port is gone, and a leg still sending there
+    /// leaves its phone hearing nothing. One whose address an SDP pinned
+    /// stays: a peer may send from one port and listen on another.
     async fn determine_packet_sides(
         session: &Arc<MediaSession>,
         participant_a: &Arc<RwLock<Participant>>,
@@ -1081,7 +1088,20 @@ impl ForwardingEngine {
         {
             let p = participant.read().await;
             match p.remote_addr {
-                Some(addr) if addr == source_addr || addr.ip() == source_addr.ip() => {
+                Some(addr) if addr == source_addr => {
+                    if p.moving_to.is_some() {
+                        // The old port again: not a move after all.
+                        drop(p);
+                        participant.write().await.moving_to = None;
+                    }
+                    return sides;
+                }
+                Some(addr) if addr.ip() == source_addr.ip() => {
+                    let follows = p.learned == Some(addr);
+                    drop(p);
+                    if follows {
+                        Self::follow_peer(session, participant, addr, source_addr, arrival).await;
+                    }
                     return sides;
                 }
                 Some(_) => {
@@ -1126,8 +1146,45 @@ impl ForwardingEngine {
             );
             counter!("forge_rtp_latch_learned_total").increment(1);
             p.remote_addr = Some(source_addr);
+            p.learned = Some(source_addr);
+            p.moving_to = None;
         }
         sides
+    }
+
+    /// A learned leg's peer sends from `to`, another port on its IP: count
+    /// it, and at [`FOLLOW_AFTER`] in a row send there.
+    async fn follow_peer(
+        session: &Arc<MediaSession>,
+        participant: &Arc<RwLock<Participant>>,
+        from: std::net::SocketAddr,
+        to: std::net::SocketAddr,
+        arrival: Side,
+    ) {
+        let mut p = participant.write().await;
+        if p.remote_addr != Some(from) {
+            // Moved by another packet, or by a re-INVITE, meanwhile.
+            return;
+        }
+        let run = match p.moving_to {
+            Some((addr, n)) if addr == to => n + 1,
+            _ => 1,
+        };
+        if run < FOLLOW_AFTER {
+            p.moving_to = Some((to, run));
+            return;
+        }
+        tracing::info!(
+            "Following the peer of session {} leg {} from {} to {} (a NAT rebinding)",
+            session.call_id().0,
+            arrival.label().as_str(),
+            from,
+            to
+        );
+        counter!("forge_rtp_latch_moved_total").increment(1);
+        p.remote_addr = Some(to);
+        p.learned = Some(to);
+        p.moving_to = None;
     }
 
     async fn decode_audio_payload(
@@ -2396,6 +2453,71 @@ mod tests {
         let sides =
             ForwardingEngine::determine_packet_sides(&session, &pa, &pb, stranger, Side::A).await;
         assert_eq!(sides, None);
+    }
+
+    /// A learned peer that moves to another port on its IP (a NAT
+    /// rebinding) is followed once it keeps sending from there; one
+    /// packet from the new port, or a straggler from the old one, moves
+    /// nothing.
+    #[tokio::test]
+    async fn a_learned_peer_is_followed_to_its_new_port() {
+        let a_remote: std::net::SocketAddr = (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 4000).into();
+        let b_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let session = latching_session(a_remote, b_ip).await;
+        let (pa, pb) = (
+            Arc::clone(session.participant_a()),
+            Arc::clone(session.participant_b()),
+        );
+        let old: std::net::SocketAddr = (b_ip, 6000).into();
+        let new: std::net::SocketAddr = (b_ip, 6200).into();
+        let from =
+            |addr| ForwardingEngine::determine_packet_sides(&session, &pa, &pb, addr, Side::B);
+        assert_eq!(from(old).await, Some((Side::B, Side::A)));
+        assert_eq!(pb.read().await.remote_addr, Some(old), "learned");
+
+        // A few from the new port, then a straggler from the old: taken,
+        // and the leg stays.
+        for _ in 0..FOLLOW_AFTER - 1 {
+            assert_eq!(from(new).await, Some((Side::B, Side::A)));
+        }
+        assert_eq!(pb.read().await.remote_addr, Some(old));
+        assert_eq!(from(old).await, Some((Side::B, Side::A)));
+        assert_eq!(from(new).await, Some((Side::B, Side::A)));
+        assert_eq!(
+            pb.read().await.remote_addr,
+            Some(old),
+            "the run began again"
+        );
+
+        // Then the new port alone: followed.
+        for _ in 0..FOLLOW_AFTER {
+            from(new).await;
+        }
+        assert_eq!(pb.read().await.remote_addr, Some(new), "followed");
+        // And the old port is now only another port on the peer's IP.
+        assert_eq!(from(old).await, Some((Side::B, Side::A)));
+        assert_eq!(pb.read().await.remote_addr, Some(new));
+    }
+
+    /// A leg whose address an SDP named is not moved by packets from
+    /// another port on that IP: a peer may send from one port and listen
+    /// on another.
+    #[tokio::test]
+    async fn a_named_peer_is_not_followed_to_another_port() {
+        let a_remote: std::net::SocketAddr = (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 4000).into();
+        let session = latching_session(a_remote, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))).await;
+        let (pa, pb) = (
+            Arc::clone(session.participant_a()),
+            Arc::clone(session.participant_b()),
+        );
+        let other: std::net::SocketAddr = (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 4002).into();
+        for _ in 0..FOLLOW_AFTER * 3 {
+            assert_eq!(
+                ForwardingEngine::determine_packet_sides(&session, &pa, &pb, other, Side::A).await,
+                Some((Side::A, Side::B))
+            );
+        }
+        assert_eq!(pa.read().await.remote_addr, Some(a_remote));
     }
 
     /// A leg that may learn from a named address learns from nowhere

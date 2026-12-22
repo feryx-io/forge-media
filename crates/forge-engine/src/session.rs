@@ -290,7 +290,19 @@ pub struct Participant {
     /// policy — the forwarding engine drops packets whose source IP is not in
     /// the set, defeating off-path latching attacks (audit finding C3).
     pub latch_allowed_ips: Option<HashSet<IpAddr>>,
+    /// The address learned from this leg's first packet, while it is
+    /// still the one sent to: a learned leg follows its peer to another
+    /// port on the same IP (a NAT rebinding); one an SDP pinned does not.
+    pub(crate) learned: Option<SocketAddr>,
+    /// Another port on the peer's IP that packets keep coming from, and
+    /// how many in a row; at [`FOLLOW_AFTER`] a learned leg moves to it.
+    pub(crate) moving_to: Option<(SocketAddr, u32)>,
 }
+
+/// Packets in a row from a learned peer's new port before the leg sends
+/// to it (100 ms of 20 ms packets): a straggler from the old port, or one
+/// duplicate, moves nothing.
+pub const FOLLOW_AFTER: u32 = 5;
 
 /// Statistics for a participant
 #[derive(Debug, Clone, Default)]
@@ -1039,6 +1051,8 @@ impl MediaSession {
             codec_config: default_codec_config.clone(),
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
 
         let participant_b = Participant {
@@ -1048,6 +1062,8 @@ impl MediaSession {
             codec_config: default_codec_config,
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
         let participant_a_codec = participant_a.codec_config.codec;
         let participant_b_codec = participant_b.codec_config.codec;
@@ -1210,6 +1226,8 @@ impl MediaSession {
             codec_config: codec_a,
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
 
         let participant_b = Participant {
@@ -1219,6 +1237,8 @@ impl MediaSession {
             codec_config: codec_b,
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
         let participant_a_codec = participant_a.codec_config.codec;
         let participant_b_codec = participant_b.codec_config.codec;
@@ -1425,6 +1445,8 @@ impl MediaSession {
             codec_config: default_codec_config.clone(),
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
 
         let participant_b = Participant {
@@ -1434,6 +1456,8 @@ impl MediaSession {
             codec_config: default_codec_config,
             stats: ParticipantStats::default(),
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
         let participant_a_codec = participant_a.codec_config.codec;
         let participant_b_codec = participant_b.codec_config.codec;
@@ -3381,6 +3405,8 @@ impl MediaSession {
                 rx_stream: RxStreamStats::default(),
             },
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
 
         let participant_b = Participant {
@@ -3402,6 +3428,8 @@ impl MediaSession {
                 rx_stream: RxStreamStats::default(),
             },
             latch_allowed_ips: None,
+            learned: None,
+            moving_to: None,
         };
         let participant_a_codec = participant_a.codec_config.codec;
         let participant_b_codec = participant_b.codec_config.codec;

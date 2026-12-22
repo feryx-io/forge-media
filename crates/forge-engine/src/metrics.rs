@@ -54,6 +54,7 @@ pub const M_RTCP_SR_SENT: &str = "forge_rtcp_sender_reports_sent_total";
 pub const M_RTP_BYTES_RECEIVED: &str = "forge_rtp_bytes_received_total";
 pub const M_RTP_BYTES_SENT: &str = "forge_rtp_bytes_sent_total";
 pub const M_RTP_PACKETS_RECEIVED: &str = "forge_rtp_packets_received_total";
+pub const M_RTP_LATCH_MOVED: &str = "forge_rtp_latch_moved_total";
 pub const M_RTP_PACKETS_SENT: &str = "forge_rtp_packets_sent_total";
 pub const M_RTP_RELAY_SUPPRESSED: &str = "forge_rtp_relay_suppressed_total";
 pub const M_RTP_UNSUPPORTED_FIRST_BYTE: &str = "forge_rtp_unsupported_first_byte_total";
@@ -101,6 +102,7 @@ pub const ALL_COUNTERS: &[&str] = &[
     M_RTCP_SR_SENT,
     M_RTP_BYTES_RECEIVED,
     M_RTP_BYTES_SENT,
+    M_RTP_LATCH_MOVED,
     M_RTP_PACKETS_RECEIVED,
     M_RTP_PACKETS_SENT,
     M_RTP_RELAY_SUPPRESSED,
@@ -163,6 +165,11 @@ pub fn describe_metrics() {
     describe_gauge!(
         M_ACTIVE_SESSIONS,
         "Media sessions currently active on this engine."
+    );
+    describe_counter!(
+        M_RTP_LATCH_MOVED,
+        "Learned RTP peers followed to another port on the same IP \
+         (a NAT rebinding)."
     );
     describe_counter!(
         M_AI_AUDIO_PACKETS_SENT,
