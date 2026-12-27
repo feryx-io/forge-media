@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-27] — workspace release
+
+**Crate versions:** forge-sdp **0.3.1** (was 0.3.0), forge-siprec **0.2.3**
+(was 0.2.2); every other crate as in 2026-12-22. No breaking changes.
+
 ### Fixed
 
-- **forge-sdp, forge-siprec — SDES keys without base64 padding.** rtpengine
+- **forge-sdp 0.3.1, forge-siprec 0.2.3 — SDES keys without base64 padding.** rtpengine
   leaves the trailing `=` off `a=crypto` keys unless `SDES-pad` is set, and
   both parsers refused them. Only AES-GCM keys have any (28 and 44 bytes),
   so an offer with several suites silently lost its GCM ones, and one with
   nothing else failed. Keys are now read with and without; we still write
   them with it.
+
+### Added
+
+- The license texts that the README and `Cargo.toml` refer to (#254).
 
 ## [2026-12-22] — workspace release
 
