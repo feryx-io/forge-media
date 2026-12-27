@@ -4,11 +4,19 @@
 //! call recording. Keys can be extracted from SDP crypto attributes or
 //! DTLS-SRTP key material.
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine};
 use dashmap::DashMap;
 use forge_rtp::{SrtpKeyMaterial, SrtpProfile};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Takes keys with and without the trailing `=`, which rtpengine leaves off.
+const LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// SRTP key management error types
 #[derive(Debug, Error)]
@@ -173,7 +181,7 @@ impl SrtpKeyManager {
         let key_b64 = key_param.split('|').next().unwrap();
 
         // Decode base64 key material
-        let key_material = STANDARD
+        let key_material = LENIENT
             .decode(key_b64)
             .map_err(|e| SrtpKeyError::Base64Error(format!("Failed to decode key: {}", e)))?;
 
@@ -304,6 +312,20 @@ mod tests {
         assert_eq!(suite, "AES_CM_128_HMAC_SHA1_80");
         assert_eq!(master_key.len(), 16);
         assert_eq!(master_salt.len(), 14);
+    }
+
+    #[test]
+    fn test_parse_without_base64_padding() {
+        for (suite, len) in [("AEAD_AES_128_GCM", 28), ("AEAD_AES_256_GCM", 44)] {
+            let padded = STANDARD.encode(vec![0xAB; len]);
+            let bare = padded.trim_end_matches('=');
+            assert_ne!(padded, bare);
+            let parse = |key: &str| {
+                let line = format!("a=crypto:1 {suite} inline:{key}");
+                SrtpKeyManager::parse_crypto_attribute(&line).unwrap()
+            };
+            assert_eq!(parse(bare), parse(&padded));
+        }
     }
 
     #[test]
