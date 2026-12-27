@@ -29,7 +29,9 @@
 //! ```
 
 use crate::{Attribute, MediaDescription, SessionDescription};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine};
 use forge_rtp::{SrtpKeyMaterial, SrtpProfile};
 use rand::Rng;
 use smol_str::SmolStr;
@@ -360,6 +362,13 @@ fn parse_key_params(key_tok: &str, suite: CryptoSuite) -> Result<Vec<CryptoInlin
     Ok(out)
 }
 
+/// Takes keys with and without the trailing `=`. RFC 4568 §6.1 does not say clearly which it is, and
+/// rtpengine leaves it off. The length is checked against the suite either way.
+const LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
 fn parse_single_key_param(part: &str, suite: CryptoSuite) -> Result<CryptoInlineKey, SdesError> {
     let body = part
         .strip_prefix("inline:")
@@ -372,7 +381,7 @@ fn parse_single_key_param(part: &str, suite: CryptoSuite) -> Result<CryptoInline
         .next()
         .ok_or_else(|| SdesError::Malformed("missing key-salt".into()))?;
 
-    let combined = STANDARD
+    let combined = LENIENT
         .decode(key_b64.as_bytes())
         .map_err(|e| SdesError::InvalidBase64(e.to_string()))?;
 
@@ -786,6 +795,27 @@ mod tests {
         let attr: CryptoAttribute = v.parse().unwrap();
         assert_eq!(attr.keys[0].master_key.len(), 32);
         assert_eq!(attr.keys[0].master_salt.len(), 12);
+    }
+
+    /// rtpengine leaves the `=` off unless told otherwise (`SDES-pad`).
+    #[test]
+    fn parse_without_base64_padding() {
+        for (suite, len) in [
+            (CryptoSuite::AeadAes128Gcm, 28),
+            (CryptoSuite::AeadAes256Gcm, 44),
+        ] {
+            let padded = STANDARD.encode(vec![0xAB; len]);
+            let bare = padded.trim_end_matches('=');
+            assert_ne!(padded, bare);
+            let parse = |key: &str| {
+                format!("1 {} inline:{key}|2^31|1:4", suite.as_str())
+                    .parse::<CryptoAttribute>()
+                    .unwrap()
+            };
+            assert_eq!(parse(bare), parse(padded.as_str()));
+            // What we write keeps it.
+            assert!(parse(bare).to_attribute_value().contains(&padded));
+        }
     }
 
     // ---------------------------------------------------------------------
