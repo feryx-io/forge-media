@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **forge-engine — forks.** `MediaSession::add_fork(leg)` binds a port pair
+  for a leg's media to be sent elsewhere, a SIPREC recording server for one;
+  `connect_fork` names the receiver, its clock rate and optional SRTP keys;
+  `pause_fork`, `resume_fork`, `fork_stats` and `remove_fork` follow, and the
+  forks go with the session. A fork is sent each packet its leg sends as it
+  arrived, decrypted and before any transcoding (telephone-events too), under
+  an SSRC of its own, with sequence numbers that keep the leg's gaps and
+  never jump, and timestamps carried across a change of the leg's stream or
+  a pause by the time that passed. Sender reports every 5 s. A send that would
+  block is dropped and counted, never waited for, and a forked session stays
+  off the XDP fast path.
+- **forge-siprec — RFC 7865 metadata** (`forge_siprec::rfc7865`): the
+  recording document in the RFC's namespace, with base64 UUID ids, sessions,
+  participants, streams by label and the three associations; a two-party call
+  in one call, and partial updates for a party replaced and for the end. The
+  parser reads what it writes and RFC 7865's own example, refuses a missing
+  or wrong namespace, DTDs and oversized documents, and skips what it does
+  not model. `forge_siprec::metadata` stays as forge-api's model.
+
 ### Fixed
 
 - **forge-engine — RTP timestamps go on through silence.** Audio scheduled

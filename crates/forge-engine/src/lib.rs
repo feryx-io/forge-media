@@ -6,6 +6,7 @@
 pub mod ai_integration;
 #[cfg(feature = "dtls")]
 pub mod dtls_srtp;
+pub mod fork;
 pub mod forwarding;
 pub mod injection;
 pub mod manager;
@@ -26,6 +27,7 @@ pub use dtls_srtp::{
 };
 pub use forge_dtmf::{DtmfDigit, DtmfMethod};
 pub use forge_mixer::{CallParty, SupervisionMode};
+pub use fork::{ForkId, ForkStats, ForkTarget};
 pub use forwarding::ForwardingEngine;
 pub use injection::{
     AudioTarget, MixMode, PlaybackHandle, PlaybackId, PlaybackManager, PlaybackOptions,

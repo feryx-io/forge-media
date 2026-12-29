@@ -1072,6 +1072,10 @@ pub struct MediaSession {
     pub(crate) recording_mixer: Arc<Mutex<RecordingMixer>>,
     /// A supervisor who monitors, whispers or barges ([`crate::party`]).
     party: std::sync::RwLock<Option<Arc<crate::party::Party>>>,
+    /// Legs' media forked elsewhere: a recording server ([`crate::fork`]).
+    forks: std::sync::RwLock<Vec<Arc<crate::fork::Fork>>>,
+    /// The id the next fork is given.
+    next_fork: std::sync::atomic::AtomicU64,
     /// Correlation id for this session's HEP RTCP / RTP-QoS chunks, when
     /// the embedder knows a better one than [`Self::call_id`] — see
     /// [`Self::set_hep_correlation_id`]. Set-once, so the RTCP path reads
@@ -1202,6 +1206,8 @@ impl MediaSession {
             recorder: Arc::new(RwLock::new(None)),
             recording_mixer: Arc::new(Mutex::new(RecordingMixer::default())),
             party: std::sync::RwLock::new(None),
+            forks: std::sync::RwLock::new(Vec::new()),
+            next_fork: std::sync::atomic::AtomicU64::new(1),
             hep_correlation_id: OnceLock::new(),
         };
 
@@ -1377,6 +1383,8 @@ impl MediaSession {
             recorder: Arc::new(RwLock::new(None)),
             recording_mixer: Arc::new(Mutex::new(RecordingMixer::default())),
             party: std::sync::RwLock::new(None),
+            forks: std::sync::RwLock::new(Vec::new()),
+            next_fork: std::sync::atomic::AtomicU64::new(1),
             hep_correlation_id: OnceLock::new(),
         };
 
@@ -1594,6 +1602,8 @@ impl MediaSession {
             recorder: Arc::new(RwLock::new(None)),
             recording_mixer: Arc::new(Mutex::new(RecordingMixer::default())),
             party: std::sync::RwLock::new(None),
+            forks: std::sync::RwLock::new(Vec::new()),
+            next_fork: std::sync::atomic::AtomicU64::new(1),
             hep_correlation_id: OnceLock::new(),
         };
 
@@ -2028,6 +2038,16 @@ impl MediaSession {
             }
         };
 
+        // A forked leg's packets must pass the forwarding loop, which
+        // feeds its forks (`crate::fork`): the kernel would bypass it.
+        if !self.forks_slot().read().expect("forks").is_empty() {
+            tracing::debug!(
+                "XDP fast path held off for session {}: it is forked",
+                self.call_id.0
+            );
+            return Ok(());
+        }
+
         // Check if already active
         if self.xdp_active.load(Ordering::Relaxed) {
             tracing::debug!(
@@ -2277,6 +2297,8 @@ impl MediaSession {
         if let Err(e) = self.remove_party().await {
             tracing::warn!("Failed to remove the supervisor: {}", e);
         }
+        // So do the forks'.
+        self.remove_forks().await;
 
         // Deallocate ports - guaranteed cleanup
         self.deallocate_ports().await;
@@ -3146,6 +3168,15 @@ impl MediaSession {
         self.party.read().expect("party slot").clone()
     }
 
+    pub(crate) fn forks_slot(&self) -> &std::sync::RwLock<Vec<Arc<crate::fork::Fork>>> {
+        &self.forks
+    }
+
+    pub(crate) fn next_fork_id(&self) -> crate::fork::ForkId {
+        self.next_fork
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn party_slot(&self) -> &std::sync::RwLock<Option<Arc<crate::party::Party>>> {
         &self.party
     }
@@ -3590,6 +3621,8 @@ impl MediaSession {
             recorder: Arc::new(RwLock::new(None)),
             recording_mixer: Arc::new(Mutex::new(RecordingMixer::default())),
             party: std::sync::RwLock::new(None),
+            forks: std::sync::RwLock::new(Vec::new()),
+            next_fork: std::sync::atomic::AtomicU64::new(1),
             hep_correlation_id: OnceLock::new(),
             relay_rfc2833: AtomicBool::new(false),
             leg_dtmf: LegDtmf::default(),
