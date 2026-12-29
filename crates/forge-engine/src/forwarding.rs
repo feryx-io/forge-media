@@ -973,6 +973,10 @@ impl ForwardingEngine {
                 continue;
             };
 
+            // The timestamp of this moment, which goes on while nothing is
+            // sent. Before the state lock, so that the two do not nest.
+            let timestamp = session.generated_timestamp_at(leg, now).await;
+
             // Build the SR under the state lock: gate on cadence + having
             // sent audio, snapshot the sender stats, and record the SR with
             // the RttTracker so a later RR can resolve to an RTT sample.
@@ -994,7 +998,7 @@ impl ForwardingEngine {
                 let mut sr = forge_rtp::rtcp::SenderReport::new(state.ssrc);
                 sr.ntp_timestamp_msw = (ntp >> 32) as u32;
                 sr.ntp_timestamp_lsw = (ntp & 0xFFFF_FFFF) as u32;
-                sr.rtp_timestamp = state.next_timestamp;
+                sr.rtp_timestamp = timestamp.unwrap_or(state.next_timestamp);
                 sr.sender_packet_count = state.packets_sent;
                 sr.sender_octet_count = state.octets_sent;
 
@@ -3233,6 +3237,63 @@ mod tests {
                 .last_sr_at
                 .is_some(),
             "SR emitted once audio + remote addr are present"
+        );
+    }
+
+    /// RFC 3550 §6.4.1: an SR's RTP timestamp belongs to the same instant as
+    /// its NTP time, also when the leg has been silent for a while.
+    #[tokio::test]
+    async fn a_sender_report_in_a_pause_has_the_timestamp_of_now() {
+        let session = make_rtcp_test_session(45000, None).await;
+        let sockets = session.leg_sockets().clone();
+        let pa = session.participant_a().clone();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut rtp = peer.local_addr().unwrap();
+        rtp.set_port(rtp.port() - 1);
+        pa.write().await.remote_addr = Some(rtp);
+
+        session
+            .schedule_audio_playout(
+                crate::media_bridge::MediaTarget::A,
+                8000,
+                &[0i16; 160],
+                None,
+                crate::media_bridge::PlayoutMode::Append,
+                crate::session::ScheduledPlayoutSource::MediaBridgeAudio,
+            )
+            .await
+            .unwrap();
+        let sent = session
+            .take_due_playout_items(ParticipantLabel::A, std::time::Instant::now())
+            .await
+            .remove(0);
+        {
+            let state = session.generated_rtp_state(ParticipantLabel::A);
+            let mut state = state.lock().await;
+            state.packets_sent = 1;
+            state.next_timestamp = sent.stream_cursor_after;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        ForwardingEngine::maybe_emit_sender_reports(
+            &session,
+            &sockets,
+            &pa,
+            session.participant_b(),
+        )
+        .await;
+
+        let mut report = [0u8; 1500];
+        let received = peer.recv_from(&mut report);
+        tokio::time::timeout(std::time::Duration::from_secs(2), received)
+            .await
+            .expect("an SR within two seconds")
+            .unwrap();
+        let ticks =
+            u32::from_be_bytes(report[16..20].try_into().unwrap()).wrapping_sub(sent.timestamp);
+        let most = sent.due_at.elapsed().as_secs_f64() * 8000.0;
+        assert!(
+            ticks >= 1600 && f64::from(ticks) <= most,
+            "{ticks} ticks after at least 1600 and at most {most:.0}"
         );
     }
 
