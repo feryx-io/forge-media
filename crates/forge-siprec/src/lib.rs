@@ -7,9 +7,25 @@
 //!
 //! - **SRC (Session Recording Client)**: Send recording streams to SRS
 //! - **SRS (Session Recording Server)**: Receive and store recording streams
-//! - **Metadata XML**: RFC 7865 compliant metadata generation
+//! - **Metadata XML**: RFC 7865 metadata ([`rfc7865`]), and forge-api's own
+//!   recording model ([`metadata`])
 //! - **Media Forking**: Duplicate RTP streams to recording server
 //! - **SRTP Support**: Forward SRTP keys for encrypted recordings
+//!
+//! # Which parts are whose
+//!
+//! [`rfc7865`] is the metadata as the RFC writes it — namespace, base64
+//! ids, streams by label, and who sends and receives which — with partial
+//! updates for a transfer and the end. It is what a recording client built
+//! on any SIP stack sends a recording server, and what FCP uses.
+//!
+//! The rest — [`sip`] (SIP messages built by hand), [`src`], [`srs`] and
+//! [`forking`] (which resends packets as they were given, still under the
+//! caller's SRTP) — is forge-api's own SIPREC client and server, kept as it
+//! is for forge-api. A recording client inside a call should fork with
+//! forge-engine's `MediaSession::add_fork` instead, which sends each leg's
+//! packets decrypted, under a stream and keys of the fork's own, without
+//! slowing the call.
 //!
 //! # Architecture
 //!
@@ -84,6 +100,7 @@
 
 pub mod forking;
 pub mod metadata;
+pub mod rfc7865;
 pub mod sip;
 pub mod src;
 pub mod srs;

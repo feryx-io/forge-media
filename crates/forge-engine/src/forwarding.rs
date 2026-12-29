@@ -447,10 +447,15 @@ impl ForwardingEngine {
             counter!("forge_dtmf_rfc2833_packets_total").increment(1);
 
             // Detect-only, or a receiver that did not negotiate
-            // telephone-event: consume the packet, don't forward it.
+            // telephone-event: consume the packet, don't forward it. A
+            // fork still has it: a recorder hears the digit as sent.
             match sides {
                 Some((_, receiver)) if session.rfc2833_relayed_to(receiver.label()) => {}
-                _ => return,
+                Some((sender, _)) => {
+                    session.feed_forks(sender.label(), &packet);
+                    return;
+                }
+                None => return,
             }
             // Relay mode: fall through to normal forwarding path.
             // The packet's PT won't match audio codecs, so pcm_samples will be
@@ -469,6 +474,10 @@ impl ForwardingEngine {
         else {
             return;
         };
+
+        // The leg's packet as it arrived, decrypted, before any codec work,
+        // for whoever it is forked to (`crate::fork`).
+        session.feed_forks(sender.label(), &packet);
 
         let sender_codec = match sender {
             Side::A => participant_a.read().await.codec_config.clone(),
@@ -2403,6 +2412,162 @@ mod tests {
         assert_eq!(len, 12 + 160, "decrypted, not relayed as ciphertext");
         assert!(buf[12..len].iter().all(|&b| b == 0xff), "B's audio");
         session.stop_forwarding().await.unwrap();
+    }
+
+    /// The next packet `listener` receives, unprotected with `srtp`.
+    async fn forked(
+        listener: &tokio::net::UdpSocket,
+        srtp: &mut forge_rtp::SrtpContext,
+    ) -> Option<forge_rtp::RtpPacket> {
+        let mut buf = [0u8; 2048];
+        let (len, _) =
+            tokio::time::timeout(Duration::from_millis(500), listener.recv_from(&mut buf))
+                .await
+                .ok()?
+                .ok()?;
+        let plain = srtp.unprotect_rtp(&buf[..len]).ok()?;
+        forge_rtp::RtpPacket::parse(bytes::Bytes::from(plain)).ok()
+    }
+
+    /// A fork of an encrypted leg (`crate::fork`): the leg's packets reach
+    /// the recorder decrypted from the leg's keys and protected with the
+    /// fork's own, with the leg's payload, under the fork's own SSRC and
+    /// numbering; the other leg's never do. Paused, nothing is sent;
+    /// resumed, the stream goes on, marked. Removed, its ports go back.
+    #[tokio::test]
+    async fn a_fork_sends_its_leg_s_packets_under_keys_of_its_own() {
+        use forge_rtp::{SrtpContext, SrtpKeyMaterial, SrtpProfile};
+        let key = |byte: u8| {
+            SrtpKeyMaterial::new(
+                vec![byte; 16],
+                vec![byte; 14],
+                SrtpProfile::Aes128CmHmacSha1_80,
+            )
+            .unwrap()
+        };
+        let session = two_peers_behind_one_address(44600).await;
+        *session.srtp_b().lock().await = SrtpContext::with_keys(key(1), key(2));
+        let mut phone_b_srtp = SrtpContext::with_keys(key(2), key(1));
+        let pool_before = session.port_pool().available_count().await;
+
+        let recorder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut recorder_srtp = SrtpContext::with_keys(key(9), key(7));
+        let (fork, ports) = session.add_fork(ParticipantLabel::B).await.unwrap();
+        assert_eq!(
+            session.port_pool().available_count().await,
+            pool_before - 1,
+            "the fork has a pair of its own"
+        );
+        assert_eq!(session.fork_ports(fork).unwrap(), ports);
+        session
+            .connect_fork(
+                fork,
+                crate::fork::ForkTarget {
+                    rtp: recorder.local_addr().unwrap(),
+                    rtcp: None,
+                    clock_rate: 8000,
+                    srtp: Some(key(7)),
+                },
+            )
+            .unwrap();
+
+        let a_server: std::net::SocketAddr = (
+            Ipv4Addr::LOCALHOST,
+            session.ports_for(ParticipantLabel::A).rtp_port,
+        )
+            .into();
+        let b_server: std::net::SocketAddr = (
+            Ipv4Addr::LOCALHOST,
+            session.ports_for(ParticipantLabel::B).rtp_port,
+        )
+            .into();
+        let phone_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut b_speaks = |sequence: u16| {
+            phone_b_srtp
+                .protect_rtp(&pcmu_packet(0xB, sequence))
+                .unwrap()
+        };
+
+        // A speaks: nothing is forked, the fork is B's.
+        phone_a
+            .send_to(&pcmu_packet(0xA, 1), a_server)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            forked(&recorder, &mut recorder_srtp).await.is_none(),
+            "A's packet was forked to B's fork"
+        );
+
+        let mut sequences = Vec::new();
+        let mut ssrc = None;
+        for sequence in 1..5 {
+            let packet = b_speaks(sequence);
+            phone_b.send_to(&packet, b_server).await.unwrap();
+            let got = forked(&recorder, &mut recorder_srtp)
+                .await
+                .expect("B's packet forked, under the fork's keys");
+            assert_eq!(got.header.payload_type(), 0, "B's codec");
+            assert_eq!(got.payload.len(), 160);
+            assert!(got.payload.iter().all(|&b| b == 0xff), "B's audio");
+            let (got_ssrc, got_sequence) = ({ got.header.ssrc }, { got.header.sequence_number });
+            assert_ne!(got_ssrc, 0xB, "the fork's own SSRC");
+            assert_eq!(*ssrc.get_or_insert(got_ssrc), got_ssrc);
+            assert_eq!(got.header.marker(), sequence == 1);
+            sequences.push(got_sequence);
+        }
+        assert!(
+            sequences.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+            "{sequences:?}"
+        );
+
+        session.pause_fork(fork).unwrap();
+        phone_b.send_to(&b_speaks(5), b_server).await.unwrap();
+        assert!(
+            forked(&recorder, &mut recorder_srtp).await.is_none(),
+            "paused"
+        );
+        session.resume_fork(fork).unwrap();
+        phone_b.send_to(&b_speaks(6), b_server).await.unwrap();
+        let resumed = forked(&recorder, &mut recorder_srtp)
+            .await
+            .expect("resumed");
+        assert!(resumed.header.marker(), "a resumed run is marked");
+        assert_eq!(
+            { resumed.header.sequence_number },
+            sequences.last().unwrap().wrapping_add(1),
+            "the stream goes on"
+        );
+        assert_eq!(session.fork_stats(fork).unwrap().packets_sent, 5);
+
+        session.remove_fork(fork).await.unwrap();
+        phone_b.send_to(&b_speaks(7), b_server).await.unwrap();
+        assert!(
+            forked(&recorder, &mut recorder_srtp).await.is_none(),
+            "removed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(session.port_pool().available_count().await, pool_before);
+        session.stop_forwarding().await.unwrap();
+    }
+
+    /// A session that ends gives its forks' ports back with its own.
+    #[tokio::test]
+    async fn a_session_s_forks_end_with_it() {
+        let session = two_peers_behind_one_address(44800).await;
+        let pool = Arc::clone(session.port_pool());
+        let before = pool.available_count().await;
+        session.add_fork(ParticipantLabel::A).await.unwrap();
+        session.add_fork(ParticipantLabel::B).await.unwrap();
+        assert_eq!(pool.available_count().await, before - 2);
+        session.stop_forwarding().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            pool.available_count().await,
+            before + 2,
+            "the session's two and the forks' two"
+        );
     }
 
     /// A session's two pairs both go back to the pool when it ends.
