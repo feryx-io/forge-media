@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-29] — workspace release
+
+**Crate versions:** forge-engine **0.9.0** (was 0.8.3), forge-siprec **0.3.0**
+(was 0.2.3); every other crate as in 2026-12-27.
+
+**Breaking changes:** none. Both bumps are new API (#257): forge-engine's
+forks and forge-siprec's `rfc7865` module.
+
 ### Added
 
 - **forge-engine — forks.** `MediaSession::add_fork(leg)` binds a port pair
