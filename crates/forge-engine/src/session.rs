@@ -723,6 +723,28 @@ pub(crate) struct ScheduledPlayoutItem {
 /// still catching any genuine speech gap. See `schedule_audio_playout_for_leg`.
 const TALKSPURT_SILENCE_GAP: Duration = Duration::from_millis(60);
 
+/// What the RTP timestamp of a leg's generated stream is at any moment.
+///
+/// RFC 3550 §5.1: the timestamp is the sampling instant, and it goes on
+/// through silence that is not sent. Each frame is stamped right behind the
+/// one before it, which is only right while there is no pause between them.
+/// This is what a pause is measured against.
+#[derive(Debug, Clone, Copy)]
+struct PlayoutClock {
+    at: Instant,
+    timestamp: u32,
+    rate: u32,
+}
+
+impl PlayoutClock {
+    fn timestamp_at(&self, when: Instant) -> u32 {
+        let elapsed = when.saturating_duration_since(self.at).as_nanos();
+        let ticks = elapsed * u128::from(self.rate) / 1_000_000_000;
+        // Timestamps wrap.
+        self.timestamp.wrapping_add(ticks as u32)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ScheduledPlayoutQueue {
     items: VecDeque<ScheduledPlayoutItem>,
@@ -736,10 +758,54 @@ pub(crate) struct ScheduledPlayoutQueue {
     /// pump happened to drain between deliveries" (no marker). DTMF
     /// scheduling does not touch it.
     audio_stream_end: Option<Instant>,
+    /// Set by the first item ever scheduled, and kept when the queue drains
+    /// or is cleared: the stream is the same one afterwards.
+    clock: Option<PlayoutClock>,
     /// Each playback's resampler, while the leg's codec runs at another
     /// rate than the audio handed in: a stream handed over a frame at a
     /// time is resampled as one, with no step at each frame's edge.
     resamplers: std::collections::HashMap<Option<String>, PlayoutResampler>,
+}
+
+impl ScheduledPlayoutQueue {
+    /// The timestamp for what is played next, at `due_at`. That is `cursor`,
+    /// right behind what came before, unless time has passed in between that
+    /// the timestamps lack.
+    ///
+    /// A producer that is a little late does not make a hole in them, since
+    /// the peer's jitter buffer absorbs that. What such delays add up to is
+    /// made good when a talkspurt starts, or once it is as long as a pause.
+    /// The timestamp never goes back.
+    fn next_timestamp(
+        &mut self,
+        cursor: u32,
+        due_at: Instant,
+        rate: u32,
+        starts_talkspurt: bool,
+    ) -> u32 {
+        let timestamp = match self.clock {
+            Some(clock) => {
+                let on_time = clock.timestamp_at(due_at);
+                let behind = on_time.wrapping_sub(cursor) as i32;
+                let pause = TALKSPURT_SILENCE_GAP.as_millis() as i64 * i64::from(clock.rate) / 1000;
+                if behind > 0 && (starts_talkspurt || i64::from(behind) >= pause) {
+                    on_time
+                } else {
+                    cursor
+                }
+            }
+            None => cursor,
+        };
+        // The first item, or a codec with another clock from here on.
+        if self.clock.map(|clock| clock.rate) != Some(rate) {
+            self.clock = Some(PlayoutClock {
+                at: due_at,
+                timestamp,
+                rate,
+            });
+        }
+        timestamp
+    }
 }
 
 /// One playback's resampling into a leg: the filter's state, and what it
@@ -2486,7 +2552,9 @@ impl MediaSession {
         if due_at < now {
             due_at = now;
         }
-        let mut stream_cursor = queue.next_rtp_timestamp.unwrap_or(rtp_cursor_fallback);
+        let cursor = queue.next_rtp_timestamp.unwrap_or(rtp_cursor_fallback);
+        let mut stream_cursor =
+            queue.next_timestamp(cursor, due_at, codec_config.clock_rate, starts_talkspurt);
         let timestamp_increment = codec_config.clock_rate / 50;
 
         // Audio at another rate than the codec's goes through this
@@ -2635,11 +2703,12 @@ impl MediaSession {
 
         let now = Instant::now();
         let mut queue = self.playout_queue_lock(leg).lock().await;
-        let base_timestamp = queue.next_rtp_timestamp.unwrap_or(rtp_cursor_fallback);
         let mut due_at = queue.next_due_at.unwrap_or(now);
         if due_at < now {
             due_at = now;
         }
+        let cursor = queue.next_rtp_timestamp.unwrap_or(rtp_cursor_fallback);
+        let base_timestamp = queue.next_timestamp(cursor, due_at, clock_rate, false);
 
         let final_cursor = base_timestamp.wrapping_add(
             events
@@ -2754,6 +2823,17 @@ impl MediaSession {
             queue.next_rtp_timestamp = None;
         }
         due
+    }
+
+    /// The RTP timestamp of the leg's generated stream at `when`, also while
+    /// nothing is sent. `None` before anything was scheduled.
+    pub(crate) async fn generated_timestamp_at(
+        &self,
+        leg: ParticipantLabel,
+        when: Instant,
+    ) -> Option<u32> {
+        let queue = self.playout_queue_lock(leg).lock().await;
+        queue.clock.map(|clock| clock.timestamp_at(when))
     }
 
     /// Get the runtime media configuration for a participant leg.
@@ -5108,6 +5188,142 @@ mod tests {
             queue.items[0].marker,
             "frame resuming after a silence gap starts a new talkspurt"
         );
+    }
+
+    async fn append_frame(session: &Arc<MediaSession>, mode: crate::media_bridge::PlayoutMode) {
+        session
+            .schedule_audio_playout(
+                crate::media_bridge::MediaTarget::A,
+                8000,
+                &[0i16; 160],
+                None,
+                mode,
+                ScheduledPlayoutSource::MediaBridgeAudio,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Takes everything queued for leg A as the pump does, and leaves the
+    /// cursor where sending it would have.
+    async fn play_out(session: &Arc<MediaSession>) -> Vec<ScheduledPlayoutItem> {
+        let items = session
+            .take_due_playout_items(ParticipantLabel::A, Instant::now() + Duration::from_secs(1))
+            .await;
+        if let Some(last) = items.last() {
+            session
+                .generated_rtp_state(ParticipantLabel::A)
+                .lock()
+                .await
+                .next_timestamp = last.stream_cursor_after;
+        }
+        items
+    }
+
+    /// How far the timestamps of two items are apart, against how far apart
+    /// they are played: 8 ticks per millisecond at 8 kHz.
+    fn assert_timestamps_follow_playout(a: &ScheduledPlayoutItem, b: &ScheduledPlayoutItem) {
+        let ticks = b.timestamp.wrapping_sub(a.timestamp) as f64;
+        let played = (b.due_at - a.due_at).as_secs_f64() * 8000.0;
+        assert!(
+            (ticks - played).abs() <= 1.0,
+            "{ticks} ticks apart, but played {played:.0} apart"
+        );
+    }
+
+    /// RFC 3550 §5.1: the timestamp is the sampling instant, so it goes on
+    /// through silence that is not sent. Otherwise a recorder that places
+    /// audio by it puts what comes after a pause right behind what came
+    /// before.
+    #[tokio::test]
+    async fn the_timestamp_goes_on_through_silence() {
+        use crate::media_bridge::PlayoutMode::Append;
+        let session = make_test_session(44000).await;
+        append_frame(&session, Append).await;
+        let mut last = play_out(&session).await.remove(0);
+        // Twice: nothing may be left over from the first.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            append_frame(&session, Append).await;
+            let next = play_out(&session).await.remove(0);
+            assert!(next.due_at - last.due_at >= Duration::from_millis(150));
+            assert_timestamps_follow_playout(&last, &next);
+            last = next;
+        }
+    }
+
+    /// A barge-in drops what is queued. The next turn starts later, and its
+    /// timestamp has to say so.
+    #[tokio::test]
+    async fn the_timestamp_goes_on_after_a_clear() {
+        use crate::media_bridge::PlayoutMode::{Append, Replace};
+        let session = make_test_session(44200).await;
+        append_frame(&session, Append).await;
+        let first = play_out(&session).await.remove(0);
+        append_frame(&session, Append).await;
+        session.clear_scheduled_playout(None, None).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        append_frame(&session, Replace).await;
+        let next = play_out(&session).await.remove(0);
+        assert_timestamps_follow_playout(&first, &next);
+    }
+
+    /// An event's timestamp is its beginning (RFC 4733 §2.2.1), and what is
+    /// said after it is later still.
+    #[tokio::test]
+    async fn the_timestamp_goes_on_before_and_after_a_digit() {
+        use crate::media_bridge::PlayoutMode::Append;
+        let session = make_test_session(44400).await;
+        append_frame(&session, Append).await;
+        let first = play_out(&session).await.remove(0);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        session
+            .schedule_dtmf_playout(
+                crate::media_bridge::MediaTarget::A,
+                forge_dtmf::DtmfDigit::Five,
+                100,
+                None,
+                Append,
+                ScheduledPlayoutSource::MediaBridgeDtmf,
+            )
+            .await
+            .unwrap();
+        let digit = play_out(&session).await;
+        assert_timestamps_follow_playout(&first, &digit[0]);
+        assert!(digit.iter().all(|i| i.timestamp == digit[0].timestamp));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        append_frame(&session, Append).await;
+        let next = play_out(&session).await.remove(0);
+        assert_timestamps_follow_playout(&first, &next);
+    }
+
+    /// A producer that is a little late leaves no hole in the timestamps:
+    /// the peer's jitter buffer absorbs that. But it must not add up.
+    #[tokio::test]
+    async fn small_delays_do_not_add_up() {
+        use crate::media_bridge::PlayoutMode::Append;
+        let session = make_test_session(44600).await;
+        let mut items = Vec::new();
+        for _ in 0..10 {
+            append_frame(&session, Append).await;
+            items.append(&mut play_out(&session).await);
+            // 30 ms late each time, or a little more.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            items[1].timestamp.wrapping_sub(items[0].timestamp),
+            160,
+            "one short delay is not a hole"
+        );
+        for item in &items {
+            let ticks = item.timestamp.wrapping_sub(items[0].timestamp) as f64 / 8000.0;
+            let played = (item.due_at - items[0].due_at).as_secs_f64();
+            assert!(
+                played - ticks < TALKSPURT_SILENCE_GAP.as_secs_f64() + 0.001
+                    && ticks < played + 0.001,
+                "{ticks:.3} s by its timestamp, but played at {played:.3} s"
+            );
+        }
     }
 
     /// A `Replace` (barge-in) always opens a new talkspurt, even when audio

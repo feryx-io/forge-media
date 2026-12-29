@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **forge-engine — RTP timestamps go on through silence.** Audio scheduled
+  after a pause got the timestamp right behind the last frame, whatever time
+  had passed, so whoever places audio by it (a call recorder, for one) heard
+  the pause cut out, and every pause added to the error. The timestamp now
+  follows playout time (RFC 3550 §5.1), also over a cleared queue and digits.
+  A producer that is less than 60 ms late still leaves no hole. RTCP sender
+  reports give the timestamp of the moment they are sent, not that of the last
+  packet.
+
 ## [2026-12-27] — workspace release
 
 **Crate versions:** forge-sdp **0.3.1** (was 0.3.0), forge-siprec **0.2.3**
